@@ -2445,13 +2445,19 @@ def main(argv=None) -> int:
 
     if args.test_alert:
         now = time.time()
-        notifier.send(Alert("PARABOLIC", "TEST", "+142% to $0.8400 (sample)", [
-            "Premarket · NASDAQ · Example Therapeutics Inc. (this is a test)",
-            "Price $0.8400  (+142% today · +38% in 15m · +9% in 5m)",
-            "Prev close $0.3470 · VWAP $0.6120 · score 91/100",
-            "15m $ volume 1.2M · rel vol 14.2x · accel 3.1x",
-            "Catalyst: FDA approval headline (GlobeNewswire, 6m ago)", clock_line(now)],
-            [("Chart", "https://www.tradingview.com/")], 3))
+        tag = f" [{cfg.name}]" if cfg.name else ""
+        notifier.send(Alert("PARABOLIC", "TEST", "+25% to $0.6000 (sample)", [
+            "THIS IS A TEST: made-up stock and prices, do not trade", clock_line(now)],
+            [("Chart", "https://www.tradingview.com/")], 3, decision=[
+                f"👀 WATCH: TEST at $0.6000, calm rise, not proven{tag}",
+                "Catalyst: FDA approval, sample (6m ago) · Up-trend left: about +6% (best 1 in 4: +17% or more)",
+                "Enter: your choice, pay no more than $0.6060 · Exit: stop $0.5600, sell half at $0.6800, "
+                "most of the rest at $0.7200"]))
+        notifier.send(Alert("STOP", "TEST", "-7% at $0.5600 (sample)", [
+            "THIS IS A TEST: made-up stock and prices, do not trade", clock_line(now)], [], 3, decision=[
+                f"🚪 EXIT ALL (if you own it): TEST at $0.5600{tag}",
+                "Catalyst: FDA approval, sample (2h ago) · Up-trend left: none expected, the plan is over",
+                "Exit: sell all now · enter again only on a new BUY"]))
         print("Test alert sent to:", ", ".join(notifier.channels) or "log only (no channels configured)")
         return 0 if notifier.channels else 1
 
