@@ -3,6 +3,7 @@ import math
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from datetime import datetime
 from pathlib import Path
 
@@ -640,7 +641,7 @@ class TestExtendedHours(unittest.TestCase):
         self.assertGreater(http.ext_calls, 0)
         self.assertIn(("RUNNER", "ROKT"), alerts)
         text = " | ".join(alerts[("RUNNER", "ROKT")].lines)
-        self.assertIn("Buy zone", text)
+        self.assertIn("entry ~", text)
         self.assertIn("Stop", text)
         self.assertIn("limit orders", text)
         tr = st.d["trades"]["ROKT"]
@@ -884,7 +885,7 @@ class TestUpsideOnly(unittest.TestCase):
             rokt = next(a for a in alerts if a.symbol == "ROKT")
             text = " ".join(rokt.lines)
             self.assertRegex(text, "Double-day candidate|Day trade")
-            self.assertIn("Buy zone", text)
+            self.assertIn("entry ~", text)
             self.assertIn("Stop", text)
             self.assertIn("Target 1", text)
             self.assertTrue(st.d["trades"]["ROKT"]["open"])               # tracked for STOP / TAKE PROFIT / SELL
@@ -911,7 +912,7 @@ class TestUpsideOnly(unittest.TestCase):
             swan = [a for a in alerts if a.kind == "BLACKSWAN"]
             self.assertTrue(swan)
             self.assertTrue(all(a.symbol != "DOWN" for a in swan))
-            self.assertIn("Buy zone", " ".join(swan[0].lines))
+            self.assertIn("entry ~", " ".join(swan[0].lines))
             self.assertIn("Record move", " ".join(swan[0].lines))
 
     def _swan_with(self, **over):
@@ -989,6 +990,111 @@ class TestNearHighAndScorecard(unittest.TestCase):
             self.assertIn("reached Target 1", card.lines[0])
             book["sent"] = True
             self.assertEqual(sc.scorecard_due("afterhours", late), [])
+
+class TestDecision(unittest.TestCase):
+    """The first three lines: BUY / WATCH / NO BUY / EXIT, catalyst + up-trend left, when to enter or exit."""
+
+    def run_one(self, cat=None, ts=NOW, trade=True, kind="PARABOLIC", g15=0.02, vwap=0.58, gain=0.25, prev=0.48,
+                session="regular", brk=False, paper=None, note="Buy zone ~$0.60", old=None):
+        with tempfile.TemporaryDirectory() as d:
+            sc, http, st = make_scanner(None, d)
+            a = S.Analysis.__new__(S.Analysis)
+            a.day_gain, a.prev_close, a.last, a.vwap, a.g15 = gain, prev, prev * (1 + gain), vwap * prev / 0.48, g15
+            sc.analysis["XX"], sc.breakout["XX"] = a, brk
+            if trade:
+                st.d.setdefault("trades", {})["XX"] = {"open": True, "ts": ts, "entry": 0.60, "stop": 0.54,
+                                                       "t1": 0.72, "t2": 0.78, "setup": "Runner"}
+                if old:
+                    st.d["trades"]["XX"]["prev"] = old
+            if cat:
+                st.d["catalysts"]["XX"] = [cat]
+            st.d["paper"] = paper or {}
+            S._EXPECTED = {"table": {"all|all|0.2": {"n": 100, "med": 0.1, "p75": 0.5}}}
+            al = S.Alert(kind, "XX", "t", [note], [], 4, 0.60)
+            try:
+                sc.decide(al, session, NOW)
+            finally:
+                S._EXPECTED = None
+            return al, st.d.get("trades", {}).get("XX")
+
+    GOOD = {"calm rise": {"n": 120, "sum": 6.0, "sq": 0.9}}
+
+    def test_watch_both_price_ranges(self):
+        for prev in (0.48, 8.0):
+            al, tr = self.run_one(prev=prev)
+            self.assertEqual((al.call, len(al.decision), tr["open"], tr["nobuy"]), ("WATCH", 3, True, True))
+            self.assertIn("Up-trend left: about +10", al.decision[1])
+            self.assertIn("Exit: stop $0.5", al.decision[2])
+            self.assertNotIn("Buy zone", " ".join(al.lines))
+
+    def test_breakout_is_watch_only_under_1(self):
+        self.assertEqual(self.run_one(brk=True, g15=0.2)[0].call, "WATCH")
+        self.assertEqual(self.run_one(brk=True, g15=0.2, prev=8.0)[0].call, "NO BUY")
+
+    def test_no_buys(self):
+        bad = {"kind": "bearish", "w": 3, "title": "Public offering", "src": "SEC", "url": "", "ts": NOW - 60}
+        self.assertIn("BAD NEWS", self.run_one(cat=bad)[0].decision[1])
+        for kw in ({"cat": bad}, {"cat": bad, "paper": self.GOOD}, {"vwap": 0.40}, {"trade": False}, {"g15": 0.1},
+                   {"gain": 0.6}, {"session": "premarket"}, {"note": "spread is too wide"}):
+            self.assertEqual(self.run_one(**kw)[0].call, "NO BUY", kw)
+
+    def test_buy_must_be_earned(self):
+        al, tr = self.run_one(paper=self.GOOD)
+        self.assertEqual((al.call, tr["nobuy"]), ("BUY", False))
+        for p in ({"n": 50, "sum": 2.5, "sq": 0.4}, {"n": 120, "sum": -2.0, "sq": 0.9},
+                  {"n": 120, "sum": 1.0, "sq": 3.0}):
+            self.assertEqual(self.run_one(paper={"calm rise": p})[0].call, "WATCH", p)
+        self.assertEqual(self.run_one(ts=NOW - 600)[0].call, "HOLD")
+
+    def test_first_exits_kept_unless_better_call(self):
+        old = {"open": True, "ts": NOW - 3600, "entry": 0.50, "stop": 0.45, "t1": 0.6, "t2": 0.65, "nobuy": True}
+        for was, g15, entry in (("NO BUY", 0.02, 0.60), ("NO BUY", 0.2, 0.50), ("WATCH", 0.02, 0.50)):
+            tr = self.run_one(g15=g15, old=dict(old, call=was))[1]
+            self.assertEqual(tr["entry"], entry)
+            self.assertTrue(tr["open"])
+
+    def test_early_breakout(self):
+        op = datetime.fromtimestamp(NOW, S.NY).replace(hour=9, minute=0, second=0, microsecond=0).timestamp()
+        ts = [int(op + 60 * k) for k in range(60)]                        # 09:00 to 09:59
+        c = [0.60] * 59 + [0.70]
+        s = S.Series("XX", ts, c[:], c[:], c[:], c[:], [1000] * 60, 0.50)
+        a = S.Analysis.__new__(S.Analysis)
+        a.prev_close, a.last, a.vwap = 0.50, 0.70, 0.60
+        self.assertTrue(S.early_breakout(s, a))
+        a.last = 0.60                                                     # not above the early high
+        self.assertFalse(S.early_breakout(s, a))
+
+    def test_paper_result(self):
+        plan = {"stop": 0.9, "t1": 1.2, "t2": 1.3}
+        self.assertAlmostEqual(S.paper_result(plan, [(0, 1, 1, 1.0), (1, 1.3, 0.89, 1)]), -0.1)
+        self.assertAlmostEqual(S.paper_result(plan, [(0, 1, 1, 1.0), (1, 1.35, 1, 1.3), (2, 1.4, 1.25, 1.4)]),
+                               0.5 * 0.2 + 0.25 * 0.3 + 0.25 * 0.4)
+        self.assertIsNone(S.paper_result({}, [(0, 1, 1, 1.0)] * 3))
+
+    def test_paper_counts_once_a_day(self):
+        with tempfile.TemporaryDirectory() as d:
+            sc, http, st = make_scanner(None, d)
+            rec = {"sym": "XX", "t": NOW, "price": 1.0, "plan": {"stop": 0.9, "t1": 1.2, "t2": 1.3}, "groups": ["calm rise"]}
+            book = {}
+            for _ in range(2):
+                sc.paper_add(book, rec, [(0, 1, 1, 1.0), (1, 1.1, 1, 1.1)])
+            self.assertEqual(st.d["paper"]["calm rise"]["n"], 1)
+
+    def test_exits(self):
+        self.assertIn("EXIT ALL", self.run_one(kind="STOP")[0].decision[0])
+        self.assertIn("EXIT HALF", self.run_one(kind="TRIM")[0].decision[0])
+
+    def test_shown_first_on_telegram(self):
+        sent = []
+        with tempfile.TemporaryDirectory() as d:
+            sc, http, st = make_scanner(None, d)
+            n = S.Notifier(sc.cfg, http)
+            n.channels = ["telegram"]
+            http.post = lambda url, json_body=None, **k: sent.append(json_body["text"])
+            al = self.run_one()[0]
+            n.send(al)
+        self.assertEqual([x.replace("<b>", "").replace("</b>", "") for x in sent[0].split("\n")[:3]], al.decision)
+
 
 class TestExpectedLeft(unittest.TestCase):
     """The "expected left" line: how much further stocks already this far up really went."""

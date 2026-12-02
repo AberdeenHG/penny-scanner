@@ -138,6 +138,8 @@ class Config:
         self.target1_r = _envf("TARGET1_R", 2.0)             # targets in multiples of risk
         self.target2_r = _envf("TARGET2_R", 3.0)
         self.trail_pct = _envf("TRAIL_PCT", 0.12)            # trailing stop after target 1
+        # a setup earns BUY only after this many paper trades with a clearly positive result after costs
+        self.paper_min = _envi("PAPER_MIN_TRADES", 100)
         self.max_spread = _envf("MAX_SPREAD", 0.05)          # skip buys with a wider bid/ask spread
         self.time_stop_min = _envi("TIME_STOP_MIN", 45)      # sell if a buy hasn't worked by then
         self.risk_amount = _envf("RISK_PER_TRADE", 0)        # $ you'd lose at the stop → share size
@@ -906,6 +908,40 @@ def plan_outcome(plan: dict, bars: list[tuple[int, float, float, float]]) -> str
     return "Target 1 reached" if t1 else "Open: neither stop nor Target 1"
 
 
+def early_breakout(s: Series, a: Analysis) -> bool:
+    """Opened up 10-100%, then within two hours rose above both its first 15 minutes and its premarket high."""
+    t = today_slice(s)
+    mins = []
+    for x in t.ts:
+        d = datetime.fromtimestamp(x, NY)
+        mins.append(d.hour * 60 + d.minute)
+    op = [i for i, m in enumerate(mins) if 570 <= m < 585]
+    pre = [i for i, m in enumerate(mins) if m < 570]
+    if not op or not (585 <= mins[-1] < 690) or not a.vwap or a.last < a.vwap or a.prev_close <= 0:
+        return False
+    return 0.10 <= t.o[op[0]] / a.prev_close - 1 <= 1.0 and a.last > max(t.h[i] for i in op + pre)
+
+
+def paper_result(plan: dict, bars: list[tuple[int, float, float, float]]) -> float | None:
+    """Return before costs of a paper trade: buy at the first close after the alert, half out at Target 1 (stop
+    then to breakeven), half the rest at Target 2, the remainder at the stop or the day's last price. A bar
+    touching both stop and target counts as stopped."""
+    if not plan.get("stop") or not plan.get("t1") or not plan.get("t2") or len(bars) < 2:
+        return None
+    entry, stop, left, got, stage = bars[0][3], plan["stop"], 1.0, 0.0, 0
+    if not stop < entry < plan["t1"]:
+        return None
+    for _, h, lo, _c in bars[1:]:
+        if lo <= stop:
+            got, left = got + left * min(stop, h), 0.0
+            break
+        if stage == 0 and h >= plan["t1"]:
+            got, left, stage, stop = got + 0.5 * plan["t1"], 0.5, 1, max(stop, entry)
+        if stage == 1 and h >= plan["t2"]:
+            got, left, stage, stop = got + 0.25 * plan["t2"], 0.25, 2, max(stop, plan["t1"])
+    return (got + left * bars[-1][3]) / entry - 1
+
+
 def check_exit(tr: dict, s: Series, a: Analysis, cfg: Config, now: float) -> tuple[str, str, bool] | None:
     """Return (kind, reason, closes_trade) for an open buy signal, updating the trade in place.
     kind: STOP | TRIM | SELL"""
@@ -1328,6 +1364,9 @@ class Alert:
     links: list = field(default_factory=list)
     priority: int = 3
     price: float | None = None
+    decision: list = field(default_factory=list)   # the three quick-decision lines shown first
+    call: str = ""                                 # BUY | WATCH | NO BUY | HOLD | EXIT
+    groups: list = field(default_factory=list)     # paper-trade groups this alert counts in
 
 
 class Notifier:
@@ -1344,27 +1383,30 @@ class Notifier:
         return f"{tag}{EMOJI[a.kind]} {LABEL[a.kind]}{sym}"
 
     def send(self, a: Alert) -> None:
-        log.info("ALERT %s %s — %s | %s", a.kind, a.symbol, a.title, " | ".join(a.lines))
+        log.info("ALERT %s %s — %s | %s", a.kind, a.symbol, a.title, " | ".join(a.decision + a.lines))
         if "telegram" in self.channels:
-            text = f"<b>{html.escape(self.head(a))}</b> — {html.escape(a.title)}\n" + "\n".join(html.escape(x) for x in a.lines)
+            top = "".join(f"<b>{html.escape(x)}</b>\n" for x in a.decision) + ("\n" if a.decision else "")
+            text = top + f"<b>{html.escape(self.head(a))}</b> — {html.escape(a.title)}\n" + "\n".join(html.escape(x) for x in a.lines)
             if a.links:
                 text += "\n" + " · ".join(f'<a href="{html.escape(u, quote=True)}">{html.escape(lbl)}</a>' for lbl, u in a.links)
             self.http.post(f"https://api.telegram.org/bot{self.cfg.telegram_token}/sendMessage",
                            json_body={"chat_id": self.cfg.telegram_chat, "text": text[:4000], "parse_mode": "HTML",
                                       "disable_web_page_preview": True})
         if "discord" in self.channels:
-            text = f"**{self.head(a)}** — {a.title}\n" + "\n".join(a.lines)
+            top = "".join(f"**{x}**\n" for x in a.decision) + ("\n" if a.decision else "")
+            text = top + f"**{self.head(a)}** — {a.title}\n" + "\n".join(a.lines)
             if a.links:
                 text += "\n" + " · ".join(f"[{lbl}](<{u}>)" for lbl, u in a.links)
             self.http.post(self.cfg.discord_webhook, json_body={"content": text[:1990]})
         if "ntfy" in self.channels:
             safe = lambda s: s.encode("latin-1", "ignore").decode("latin-1")
-            headers = {"Title": safe(f"{LABEL[a.kind]}{': ' + a.symbol if a.symbol else ''} - {a.title}")[:200],
+            title = a.decision[0] if a.decision else f"{LABEL[a.kind]}{': ' + a.symbol if a.symbol else ''} - {a.title}"
+            headers = {"Title": safe(title).strip()[:200],
                        "Tags": NTFY_TAGS[a.kind], "Priority": str(max(1, min(5, a.priority)))}
             if a.links:
                 headers["Click"] = a.links[0][1]
             self.http.post(f"{self.cfg.ntfy_server}/{self.cfg.ntfy_topic}",
-                           data="\n".join(a.lines).encode("utf-8"), headers=headers)
+                           data="\n".join(a.decision[1:] + a.lines).encode("utf-8"), headers=headers)
         if "telegram" in self.channels:
             time.sleep(1.0)  # Telegram allows ~1 msg/sec per chat
 
@@ -1437,6 +1479,8 @@ class Scanner:
         self.last_quick: dict[str, tuple] = {}
         self.runner: dict[str, tuple[float, list]] = {}
         self.split_note: dict[str, str] = {}
+        self.analysis: dict[str, Analysis] = {}
+        self.breakout: dict[str, bool] = {}
 
     # ---- setup ----
     def load_universe(self) -> int:
@@ -1628,6 +1672,8 @@ class Scanner:
                     if not a:
                         continue
             self.last_quick[sym] = (a.last, a.day_gain, a.g15)
+            self.analysis[sym] = a
+            self.breakout[sym] = early_breakout(s, a)
             mindv = self.cfg.min_dv_extended if ext else self.cfg.min_dv_regular
             if sym not in vol_known:
                 mindv = 0.0  # extended-hours volume feed down: judge on price rather than go blind
@@ -1714,6 +1760,10 @@ class Scanner:
                    and tr.get("ts") == now}
         alerts = [a for a in alerts if not (a.kind == "RUNNER" and a.symbol in para and a.symbol not in planned)]
 
+        # 5b) the three quick-decision lines at the top of each alert
+        for a in alerts:
+            self.decide(a, session, now)
+
         # 6) rank, enrich with bid/ask, send
         alerts.sort(key=lambda x: (-x.priority, -self.runner.get(x.symbol, (0.0, []))[0]))
         out, overflow = [], []
@@ -1752,6 +1802,142 @@ class Scanner:
                 self.add_to_watch(a, now)
         return out + overflow
 
+    # ---- quick decision ----
+    def catalyst_text(self, sym: str, now: float) -> tuple[str, bool]:
+        """(short catalyst text, is there serious bad news in the last 24 h)."""
+        cats = [c for c in self.state.d["catalysts"].get(sym) or [] if now - c["ts"] < 24 * 3600]
+        bad = [c for c in cats if c["kind"] == "blackswan" or (c["kind"] == "bearish" and c["w"] >= 3)]
+        good = [c for c in cats if c["kind"] == "bullish"]
+        pick = max(bad or good or cats, key=lambda c: (c["w"], c["ts"]), default=None)
+        if not pick:
+            return "none found", False
+        title = pick["title"] if len(pick["title"]) <= 90 else pick["title"][:89].rstrip() + "…"
+        if bad:
+            return f"BAD NEWS: {title} ({age_str(now - pick['ts'])})", True
+        return (title if good else f"none clear (latest news: {title})") + f" ({age_str(now - pick['ts'])})", False
+
+    def decide(self, al: Alert, session: str, now: float) -> None:
+        """Fill the three lines a reader acts on: (1) BUY / WATCH / NO BUY / EXIT, (2) catalyst + up-trend
+        left, (3) when to enter or exit. A 59-day study (Dec 2026, costs included) found no rule that makes
+        money, so a calm rise or an under-$1 early breakout is only WATCH; BUY needs a proven paper record."""
+        sym = al.symbol
+        tag = f" [{self.cfg.name}]" if self.cfg.name else ""
+        tr = self.state.d.get("trades", {}).get(sym) or {}
+        if al.kind in ("STOP", "SELL", "TRIM", "EXIT"):
+            text, _ = self.catalyst_text(sym, now)
+            al.call = "EXIT"
+            own = " (if you own it)" if tr.get("nobuy") else ""
+            px = fp(al.price) if al.price else "market price"
+            if al.kind == "TRIM":
+                a = self.analysis.get(sym)
+                got = expected_stats(a.day_gain, a.prev_close, session) if a else None
+                left = f"about {pct(got[1]['med'])}" if got else "unknown"
+                part = "MOST" if tr.get("t2_hit") else "HALF"
+                al.decision = [f"💰 EXIT {part}{own}: {sym} at {px}{tag}",
+                               f"Catalyst: {text} · Up-trend left: {left}",
+                               f"Exit: sell {part.lower()} now · sell the rest if it falls to {fp(tr.get('stop'))}"]
+            else:
+                al.decision = [f"🚪 EXIT ALL{own}: {sym} at {px}{tag}",
+                               f"Catalyst: {text} · Up-trend left: none expected, the plan is over",
+                               "Exit: sell all now · enter again only on a new BUY"]
+            return
+        if al.kind not in ("PARABOLIC", "BLACKSWAN", "BUY", "RUNNER"):
+            return
+        a = self.analysis.get(sym)
+        if not a or (al.kind == "BLACKSWAN" and a.day_gain <= 0):
+            return
+        text, bad = self.catalyst_text(sym, now)
+        got = expected_stats(max(a.day_gain, 0.20), a.prev_close, session)   # +15–20% uses the +20% group
+        st = got[1] if got else None
+        line2 = f"Catalyst: {text} · Up-trend left: " + (
+            f"about {pct(st['med'])} (best 1 in 4: {pct(st['p75'])} or more)" if st else "unknown")
+        fresh = tr.get("ts") == now
+        wide = any("too wide" in x for x in al.lines)
+        calm = (session == "regular" and 0.20 <= a.day_gain < 0.40 and a.g15 < 0.04
+                and bool(a.vwap) and 0 <= a.last / a.vwap - 1 < 0.08)
+        brk = session == "regular" and a.prev_close < 1 and self.breakout.get(sym, False)
+        al.groups = ((["calm rise"] if calm else []) + (["early breakout"] if brk else [])
+                     + [f"news: {self.news_type(sym, now)}"])
+        if tr.get("open") and not fresh and not tr.get("nobuy"):
+            al.call = "HOLD"
+            al.decision = [f"⏸ NO BUY (hold if you own it): {sym} at {fp(a.last)}{tag}", line2,
+                           f"Exit: sell if it falls to {fp(tr['stop'])}"
+                           + ("" if tr.get("t2_hit") else f" · sell most at {fp(tr['t2'])}" if tr.get("t1_hit")
+                              else f" · sell half at {fp(tr['t1'])}")]
+            return
+        planned = fresh and tr.get("open")
+        proven = next((g for g in al.groups if self.proven(g)), None)
+        why = when = ""
+        if bad:
+            call, why, when = "NO BUY", "bad news", "Enter: don't, while this news stands"
+        elif wide:
+            call, why, when = "NO BUY", "gap between buy and sell price too wide", "Enter: not yet, wait for a WATCH or BUY"
+        elif not planned:
+            call, why, when = "NO BUY", "no safe stop yet", "Enter: not yet, wait for a WATCH or BUY"
+        elif proven:
+            call = "BUY"
+        elif calm or brk:
+            call = "WATCH"
+        else:
+            call = "NO BUY"
+            why = "rising too fast" if a.g15 >= 0.04 or (a.vwap and a.last >= a.vwap * 1.08) else "not a calm rise"
+            when = "Enter: not yet, wait for a WATCH or BUY"
+        rank = {"NO BUY": 0, "WATCH": 1, "BUY": 2}
+        al.call = call
+        if planned:
+            tr["call"], tr["nobuy"] = call, call != "BUY"
+            old = tr.pop("prev", None)
+            # anyone who bought earlier keeps the exits they first saw, unless this is a better call
+            if old and rank[call] <= rank.get(old.get("call"), 0):
+                self.state.d["trades"][sym] = tr = old
+        al.priority = {"BUY": 5, "WATCH": 4, "NO BUY": min(al.priority, 3)}[call]
+        if call != "BUY":
+            al.lines = [x.replace("Buy zone ~", "If you buy: entry ~") for x in al.lines]
+        exits = (f" · Exit: stop {fp(tr['stop'])}, sell half at {fp(tr['t1'])}, most of the rest at {fp(tr['t2'])}"
+                 if tr.get("stop") and not tr.get("t1_hit") else "")
+        if call == "NO BUY":
+            al.decision = [f"❌ NO BUY: {sym} at {fp(a.last)}, {why}{tag}", line2, when]
+        elif call == "WATCH":
+            al.decision = [f"👀 WATCH: {sym} at {fp(a.last)}, {'calm rise' if calm else 'early breakout'}, not proven{tag}",
+                           line2, f"Enter: your choice, pay no more than {fp(a.last * 1.01)}" + exits]
+        else:
+            al.decision = [f"✅ BUY: {sym} at {fp(a.last)}, {proven}{tag}", line2,
+                           f"Enter: now, pay no more than {fp(a.last * 1.01)}" + exits]
+
+    def news_type(self, sym: str, now: float) -> str:
+        cats = [c for c in self.state.d["catalysts"].get(sym) or []
+                if c["kind"] == "bullish" and now - c["ts"] < 24 * 3600]
+        if not cats:
+            return "none"
+        lbl = classify_headline(max(cats, key=lambda c: (c["w"], c["ts"]))["title"])
+        return lbl[2] if lbl[0] == "bullish" else "other good news"
+
+    def proven(self, group: str) -> bool:
+        """Has this group clearly made money on paper after costs? Many groups are checked at once, so the
+        bar is high: enough trades and an average at least 2.5 standard errors above zero."""
+        p = (self.state.d.get("paper") or {}).get(group)
+        if not p or p["n"] < max(2, self.cfg.paper_min):
+            return False
+        mean = p["sum"] / p["n"]
+        var = max(0.0, p["sq"] / p["n"] - mean ** 2) * p["n"] / (p["n"] - 1)
+        return mean > 0 and mean >= 2.5 * math.sqrt(var / p["n"])
+
+    def paper_add(self, book: dict, rec: dict, after: list) -> None:
+        """Paper-trade one alert, counting each stock once a day per group."""
+        ret = paper_result(rec.get("plan") or {}, after)
+        if ret is None:
+            return
+        cost = (0.03 if (rec["price"] or 0) < 1 else 0.015) + (0 if session_at(rec["t"]) == "regular" else 0.01)
+        done = book.setdefault("papered", [])
+        for g in rec.get("groups") or []:
+            if f"{rec['sym']}|{g}" in done:
+                continue
+            done.append(f"{rec['sym']}|{g}")
+            p = self.state.d.setdefault("paper", {}).setdefault(g, {"n": 0, "sum": 0.0, "sq": 0.0})
+            p["n"] += 1
+            p["sum"] += ret - cost
+            p["sq"] += (ret - cost) ** 2
+
     # ---- scorecard ----
     def score_record(self, a: Alert, now: float) -> None:
         """Remember each PARABOLIC / BLACK SWAN alert (with its plan) and every STOP / TAKE PROFIT / SELL
@@ -1768,7 +1954,9 @@ class Scanner:
             prev = q[0] / (1 + q[1]) if q and q[1] > -1 else self.universe.get(a.symbol, {}).get("prev")
             book["alerts"].append({"sym": a.symbol, "kind": a.kind, "t": now, "price": a.price, "grade": grade,
                                    "prev": prev,
-                                   "plan": {k: tr[k] for k in ("entry", "stop", "t1", "t2") if k in tr} if tr.get("open") else {},
+                                   "plan": {k: tr[k] for k in ("entry", "stop", "t1", "t2") if k in tr}
+                                   if tr.get("open") or tr.get("ts") == now else {},
+                                   "call": a.call, "groups": a.groups if a.call in ("BUY", "WATCH", "NO BUY") else [],
                                    "exits": []})
         elif a.kind in ("STOP", "TRIM", "SELL"):
             for rec in reversed(book["alerts"]):
@@ -1792,6 +1980,7 @@ class Scanner:
     def build_scorecard(self, day: str, now: float) -> Alert:
         book = self.state.d["scorecard"][day]
         lines, n, t1n, stopn, big, best = [], 0, 0, 0, 0, []
+        calls: dict[str, list[int]] = {}
         for rec in book["alerts"]:
             n += 1
             sym, price = rec["sym"], rec["price"] or 0
@@ -1799,6 +1988,8 @@ class Scanner:
             after = [(ts, h, lo, c) for ts, h, lo, c in bars if ts >= rec["t"] - 60]
             when = datetime.fromtimestamp(rec["t"], NY).strftime("%H:%M ET")
             head = f"{EMOJI.get(rec['kind'], '')} {sym} {when} @ {fp(price)}" + (f" ({rec['grade']})" if rec["grade"] else "")
+            if rec.get("call"):
+                head += f" [{rec['call']}]"
             if not after or price <= 0:
                 lines.append(head + " → no price data")
                 continue
@@ -1806,6 +1997,12 @@ class Scanner:
             close = after[-1][3]
             best.append(hi / price - 1)
             outcome = plan_outcome(rec.get("plan") or {}, after)
+            self.paper_add(book, rec, [b for b in after if b[0] >= rec["t"]])   # first minute after the alert
+            if rec.get("call") in ("BUY", "WATCH", "NO BUY"):
+                c3 = calls.setdefault(rec["call"], [0, 0, 0])
+                c3[0] += 1
+                c3[1] += outcome.startswith("Target")
+                c3[2] += outcome.startswith("Stopped")
             if outcome.startswith("Target"):
                 t1n += 1
             elif outcome.startswith("Stopped"):
@@ -1822,7 +2019,13 @@ class Scanner:
                 lines.append("   no exit alert was sent")
         summary = (f"{n} alerts · reached Target 1: {t1n} · stopped out: {stopn} · ran 100%+ on the day: {big}"
                    + (f" · avg best move {pct(sum(best) / len(best))}" if best else ""))
-        return Alert("INFO", "", f"scorecard {day}", [summary] + lines + [clock_line(now)], [], 3)
+        verdicts = [f"{k} calls: {c3[0]} · reached Target 1: {c3[1]} · stopped out: {c3[2]}"
+                    for k, c3 in sorted(calls.items())]
+        paper = self.state.d.get("paper") or {}
+        verdicts += [f"Paper trades so far, {g}: {p['n']}, average {pct(p['sum'] / p['n'])} after costs"
+                     + (" (earned BUY)" if self.proven(g) else "")
+                     for g, p in sorted(paper.items(), key=lambda kv: -kv[1]["n"])[:6]]
+        return Alert("INFO", "", f"scorecard {day}", [summary] + verdicts + lines + [clock_line(now)], [], 3)
 
     # ---- exit watch ----
     def add_to_watch(self, a: Alert, now: float) -> None:
@@ -1996,18 +2199,22 @@ class Scanner:
         so STOP / TAKE PROFIT / SELL alerts follow in every session."""
         trades = self.state.d.setdefault("trades", {})
         tr = trades.get(sym)
-        if not self.cfg.trade_signals or (tr and tr.get("open")):
+        if not self.cfg.trade_signals or (tr and tr.get("open")
+                                             and not (tr.get("nobuy") and self.cfg.upside_only)):
             return []
         plan = plan or runner_plan(s, a, self.cfg)
         if not plan:
             return ["Watch only: not enough bars yet for a stop — wait for a BUY SETUP"]
         ba = fetch_bid_ask(self.http, sym)
         spread = (ba[1] - ba[0]) / ((ba[1] + ba[0]) / 2) if ba else None
-        if spread is not None and spread > self.cfg.max_spread:
-            return [f"Watch only: bid/ask spread {spread * 100:.1f}% is too wide for a buy plan"]
+        old = {k: v for k, v in tr.items() if k != "prev"} if tr and tr.get("open") else None
         trades[sym] = {"d": datetime.fromtimestamp(now, NY).date().isoformat(), "ts": now, "open": True,
                        "setup": plan.name, "entry": plan.entry, "stop": plan.stop, "t1": plan.t1, "t2": plan.t2,
                        "high": plan.entry}
+        if old:
+            trades[sym]["prev"] = old    # an earlier NO BUY plan: kept unless this one becomes a BUY
+        if spread is not None and spread > self.cfg.max_spread:
+            return [f"Watch only: bid/ask spread {spread * 100:.1f}% is too wide for a buy plan"]
         gain = lambda x: x / plan.entry - 1
         out = [f"Buy zone ~{fp(plan.entry)} · Stop {fp(plan.stop)} ({pct(-plan.risk_pct)}) — {plan.note.lower()}",
                f"Target 1 {fp(plan.t1)} ({pct(gain(plan.t1))}) · Target 2 {fp(plan.t2)} ({pct(gain(plan.t2))})"
@@ -2091,7 +2298,7 @@ class Scanner:
         """Buy zone / stop / targets for a PARABOLIC or BLACK SWAN alert (tracked for STOP / TAKE PROFIT /
         SELL alerts), or the plan already running for this stock."""
         tr = self.state.d.get("trades", {}).get(sym)
-        if tr and tr.get("open"):
+        if tr and tr.get("open") and not tr.get("nobuy"):
             return [f"Already tracking: buy ~{fp(tr['entry'])} · stop {fp(tr['stop'])} · "
                     f"targets {fp(tr['t1'])} / {fp(tr['t2'])}" + (" (target 1 hit)" if tr.get("t1_hit") else "")]
         setup = find_buy_setup(s, a, self.cfg)   # a clean pullback / VWAP entry beats buying the spike
