@@ -140,6 +140,11 @@ class Config:
         self.trail_pct = _envf("TRAIL_PCT", 0.12)            # trailing stop after target 1
         # a setup earns BUY only after this many paper trades with a clearly positive result after costs
         self.paper_min = _envi("PAPER_MIN_TRADES", 100)
+        # "ENTER?" follow-up after a NO BUY: it dips, holds the skip line, then rises back over the alert price
+        self.entry_alerts = _env("ENTRY_ALERTS", "on").lower() != "off"
+        self.entry_min_dip = _envf("ENTRY_MIN_DIP", 0.03)
+        self.entry_max_over = _envf("ENTRY_MAX_OVER", 0.03)  # further above the level than this = chasing
+        self.resend_min = _envi("RESEND_MINUTES", 60)        # keep retrying a failed message this long
         self.max_spread = _envf("MAX_SPREAD", 0.05)          # skip buys with a wider bid/ask spread
         self.time_stop_min = _envi("TIME_STOP_MIN", 45)      # sell if a buy hasn't worked by then
         self.risk_amount = _envf("RISK_PER_TRADE", 0)        # $ you'd lose at the stop → share size
@@ -877,6 +882,43 @@ def runner_plan(s: Series, a: Analysis, cfg: Config) -> Setup | None:
                  "Stop sits just under the base it broke out of")
 
 
+def entry_levels(a: Analysis, cfg: Config) -> tuple[float, float]:
+    """(rise back above, skip if below) for a stock just called NO BUY. The skip line is VWAP, raised where
+    a dip that deep would put the stop further away than MAX_RISK_PCT."""
+    deepest = a.last * (1 - cfg.max_risk_pct) / 0.99
+    return a.last, min(max(a.vwap or 0.0, deepest), a.last * 0.99)
+
+
+def find_entry(s: Series, a: Analysis, w: dict, cfg: Config) -> tuple[str, Setup | None]:
+    """Dip-and-recover entry after a NO BUY, from 1-minute bars that started after it.
+    ("wait", None), ("failed", None) once the skip line is lost, or ("enter", plan)."""
+    t = today_slice(s)
+    i0 = next((i for i, x in enumerate(t.ts) if x > w["t"]), None)
+    if i0 is None or len(t.ts) - i0 < 4:
+        return "wait", None
+    level, floor = w["level"], w["floor"]
+    low_i = min(range(i0, len(t.ts)), key=lambda i: t.l[i])
+    low = t.l[low_i]
+    if low < floor:
+        return "failed", None
+    need = min(cfg.entry_min_dip, (1 - floor / level) / 2)   # a skip line close by allows only a small dip
+    if low > level * (1 - need) or low_i == len(t.ts) - 1:
+        return "wait", None
+    if not level < a.last <= level * (1 + cfg.entry_max_over) or (a.vwap and a.last < a.vwap):
+        return "wait", None
+    vol = [x or 0 for x in t.v]
+    dip = [v for v in vol[max(i0, low_i - 5): low_i + 1] if v > 0]
+    if dip and max(vol[-3:]) < 1.2 * statistics.mean(dip):
+        return "wait", None
+    entry = a.last
+    stop = min(low * 0.99, entry * (1 - cfg.min_risk_pct))
+    risk = entry - stop
+    if risk / entry > cfg.max_risk_pct + cfg.entry_max_over:
+        return "wait", None
+    return "enter", Setup("Dip entry", entry, stop, entry + cfg.target1_r * risk, entry + cfg.target2_r * risk,
+                          risk / entry, f"Dipped to {fp(low)}, held above {fp(floor)}, rose back over {fp(level)}")
+
+
 def fetch_day_bars(http: Http, sym: str, day: str) -> list[tuple[int, float, float, float]]:
     """(ts, high, low, close) 1-minute bars incl. pre/after-hours for one ET date (last 5 days)."""
     http.prime_yahoo()
@@ -1297,6 +1339,7 @@ class State:
         today = datetime.fromtimestamp(now, NY).date().isoformat()
         self.d["daily"] = {s: v for s, v in self.d["daily"].items() if v.get("d") == today}
         self.d["trades"] = {s: t for s, t in self.d.get("trades", {}).items() if t.get("d") == today}
+        self.d["entrywatch"] = {s: w for s, w in self.d.get("entrywatch", {}).items() if w.get("d") == today}
         self.d["watch"] = {s: w for s, w in self.d.get("watch", {}).items() if now - w["t"] < watch_days * 86400}
         cutoff = (datetime.fromtimestamp(now, NY).date() - timedelta(days=5)).isoformat()
         self.d["scorecard"] = {d: b for d, b in self.d.get("scorecard", {}).items() if d >= cutoff}
@@ -1344,15 +1387,15 @@ class State:
 # ─────────────────────────────── alerts ────────────────────────────────
 
 EMOJI = {"PARABOLIC": "🚀", "CATALYST": "⚡", "BLACKSWAN": "🦢", "HALT": "⛔", "CRASH": "📉", "INFO": "🟢", "WARN": "⚠️",
-         "BUY": "✅", "TRIM": "💰", "SELL": "🔻", "STOP": "🛑", "RUNNER": "🔥", "EXIT": "🚪"}
+         "BUY": "✅", "TRIM": "💰", "SELL": "🔻", "STOP": "🛑", "RUNNER": "🔥", "EXIT": "🚪", "ENTRY": "👀"}
 LABEL = {"PARABOLIC": "PARABOLIC", "CATALYST": "CATALYST", "BLACKSWAN": "BLACK SWAN", "HALT": "HALT",
          "CRASH": "CRASH", "INFO": "Scanner", "WARN": "Scanner warning",
          "BUY": "BUY SETUP", "TRIM": "TAKE PROFIT", "SELL": "SELL", "STOP": "STOP HIT", "RUNNER": "RUNNER WATCH",
-         "EXIT": "EXIT / SELL"}
+         "EXIT": "EXIT / SELL", "ENTRY": "ENTER?"}
 NTFY_TAGS = {"PARABOLIC": "rocket", "CATALYST": "zap", "BLACKSWAN": "swan", "HALT": "no_entry",
              "CRASH": "chart_with_downwards_trend", "INFO": "green_circle", "WARN": "warning",
              "BUY": "white_check_mark", "TRIM": "moneybag", "SELL": "small_red_triangle_down", "STOP": "octagonal_sign",
-             "RUNNER": "fire", "EXIT": "door"}
+             "RUNNER": "fire", "EXIT": "door", "ENTRY": "eyes"}
 
 
 @dataclass
@@ -1372,6 +1415,7 @@ class Alert:
 class Notifier:
     def __init__(self, cfg: Config, http: Http) -> None:
         self.cfg, self.http = cfg, http
+        self.outbox: list = []      # Telegram messages that failed; the scanner keeps this list in its state
         self.channels = [n for n, ok in (("telegram", cfg.telegram_token and cfg.telegram_chat),
                                          ("discord", cfg.discord_webhook), ("ntfy", cfg.ntfy_topic)) if ok]
         if not self.channels:
@@ -1382,6 +1426,27 @@ class Notifier:
         tag = f"[{self.cfg.name}] " if self.cfg.name else ""   # tells two scanners apart in one chat
         return f"{tag}{EMOJI[a.kind]} {LABEL[a.kind]}{sym}"
 
+    def telegram(self, text: str) -> bool:
+        return self.http.post(f"https://api.telegram.org/bot{self.cfg.telegram_token}/sendMessage",
+                              json_body={"chat_id": self.cfg.telegram_chat, "text": text[:4000], "parse_mode": "HTML",
+                                         "disable_web_page_preview": True}) is not False
+
+    def resend(self) -> None:
+        """Retry messages that failed earlier, oldest first, until they are too old to be useful."""
+        if "telegram" not in self.channels:
+            return
+        while self.outbox:
+            m = self.outbox[0]
+            age = (time.time() - m["t"]) / 60
+            if age > self.cfg.resend_min:
+                log.warning("Giving up on a message that failed %.0f min ago", age)
+            elif self.telegram(f"⏰ <b>Delayed {max(1, round(age))} min: check the price first</b>\n{m['text']}"):
+                log.info("Resent a message that failed %.0f min ago", age)
+                time.sleep(1.0)
+            else:
+                return
+            self.outbox.pop(0)
+
     def send(self, a: Alert) -> None:
         log.info("ALERT %s %s — %s | %s", a.kind, a.symbol, a.title, " | ".join(a.decision + a.lines))
         if "telegram" in self.channels:
@@ -1389,9 +1454,10 @@ class Notifier:
             text = top + f"<b>{html.escape(self.head(a))}</b> — {html.escape(a.title)}\n" + "\n".join(html.escape(x) for x in a.lines)
             if a.links:
                 text += "\n" + " · ".join(f'<a href="{html.escape(u, quote=True)}">{html.escape(lbl)}</a>' for lbl, u in a.links)
-            self.http.post(f"https://api.telegram.org/bot{self.cfg.telegram_token}/sendMessage",
-                           json_body={"chat_id": self.cfg.telegram_chat, "text": text[:4000], "parse_mode": "HTML",
-                                      "disable_web_page_preview": True})
+            if not self.telegram(text):
+                log.warning("Message for %s not sent, will retry", a.symbol or a.kind)
+                self.outbox.append({"t": time.time(), "text": text})
+                del self.outbox[:-50]
         if "discord" in self.channels:
             top = "".join(f"**{x}**\n" for x in a.decision) + ("\n" if a.decision else "")
             text = top + f"**{self.head(a)}** — {a.title}\n" + "\n".join(a.lines)
@@ -1471,9 +1537,14 @@ def prob_reach(dec: list[float], x: float) -> float | None:
 # ─────────────────────────────── scanner ───────────────────────────────
 
 
+ENTRY_GROUP = "rise after a dip"
+
+
 class Scanner:
     def __init__(self, cfg: Config, http: Http, state: State, notifier: Notifier, clock=time.time) -> None:
         self.cfg, self.http, self.state, self.notifier, self.clock = cfg, http, state, notifier, clock
+        if notifier is not None:
+            notifier.outbox = state.d.setdefault("outbox", [])
         self.universe: dict[str, dict] = {}
         self.cik_map: dict[str, str] = {}
         self.last_quick: dict[str, tuple] = {}
@@ -1640,13 +1711,15 @@ class Scanner:
         hot |= self.state.recently_alerted(now) & set(self.universe)
         open_trades = self.state.d.setdefault("trades", {})
         hot |= {s for s, tr in open_trades.items() if tr.get("open")}
+        waiting = self.state.d.setdefault("entrywatch", {})
+        hot |= set(waiting)
         def heat(s):
             q = self.last_quick.get(s, (0, 0, 0))
             base = max(abs(q[1]), abs(q[2]) * 3)
             mc = self.universe.get(s, {}).get("mcap") or 1e9
             bull = any(c["kind"] == "bullish" and c["w"] >= 3 for c in self.state.d["catalysts"].get(s, []))
             return base * (1.5 if mc < 25e6 else 1.2 if mc < 50e6 else 1.0) * (1.3 if bull else 1.0)
-        ranked = sorted(hot, key=lambda s: (not open_trades.get(s, {}).get("open"), -heat(s)))
+        ranked = sorted(hot, key=lambda s: (not (open_trades.get(s, {}).get("open") or s in waiting), -heat(s)))
         deep = ranked[: self.cfg.max_deep_scans]
         charts = fetch_charts(self.http, deep)
         vol_known = self.fill_extended_volume(charts, session, now) if ext else set(charts)
@@ -1689,6 +1762,10 @@ class Scanner:
                 ta = self.trade_signal(sym, s, a, session, now, mindv, open_new=not self.cfg.upside_only)
                 if ta:
                     alerts.append(ta)
+                ea = self.entry_alert(sym, s, a, session, now, mindv) if sym in waiting and not ta else None
+                if ea:
+                    alerts.append(ea)
+                    continue
             above_vwap = a.vwap is None or a.last >= a.vwap
             parabolic = (self.cfg.in_range(a.prev_close) and a.day_gain >= self.cfg.min_day_gain
                          and a.g15 >= min15 and a.dv15 >= mindv and a.score >= self.cfg.parabolic_score
@@ -1839,9 +1916,9 @@ class Scanner:
             else:
                 al.decision = [f"🚪 EXIT ALL{own}: {sym} at {px}{tag}",
                                f"Catalyst: {text} · Up-trend left: none expected, the plan is over",
-                               "Exit: sell all now · enter again only on a new BUY"]
+                               "Exit: sell all now · enter again only on a new ENTER? or BUY"]
             return
-        if al.kind not in ("PARABOLIC", "BLACKSWAN", "BUY", "RUNNER"):
+        if al.kind not in ("PARABOLIC", "BLACKSWAN", "BUY", "RUNNER", "ENTRY"):
             return
         a = self.analysis.get(sym)
         if not a or (al.kind == "BLACKSWAN" and a.day_gain <= 0):
@@ -1858,6 +1935,16 @@ class Scanner:
         brk = session == "regular" and a.prev_close < 1 and self.breakout.get(sym, False)
         al.groups = ((["calm rise"] if calm else []) + (["early breakout"] if brk else [])
                      + [f"news: {self.news_type(sym, now)}"])
+        if al.kind == "ENTRY":
+            al.groups = [ENTRY_GROUP]      # practice-traded on its own, never mixed with other groups
+            earned = self.proven(ENTRY_GROUP)
+            al.call, al.priority = ("BUY", 5) if earned else ("WATCH", 4)
+            tr["call"], tr["nobuy"] = al.call, not earned
+            al.decision = [(f"✅ BUY: {sym} at {fp(al.price)}, {ENTRY_GROUP}{tag}" if earned
+                            else f"👀 ENTER? {sym} at {fp(al.price)}, {ENTRY_GROUP}, not proven{tag}"), line2,
+                           f"Enter: {'now' if earned else 'your choice'}, pay no more than {fp(al.price * 1.01)}"
+                           f" · Exit: stop {fp(tr['stop'])}, sell half at {fp(tr['t1'])}, most of the rest at {fp(tr['t2'])}"]
+            return
         if tr.get("open") and not fresh and not tr.get("nobuy"):
             al.call = "HOLD"
             al.decision = [f"⏸ NO BUY (hold if you own it): {sym} at {fp(a.last)}{tag}", line2,
@@ -1871,9 +1958,9 @@ class Scanner:
         if bad:
             call, why, when = "NO BUY", "bad news", "Enter: don't, while this news stands"
         elif wide:
-            call, why, when = "NO BUY", "gap between buy and sell price too wide", "Enter: not yet, wait for a WATCH or BUY"
+            call, why, when = "NO BUY", "gap between buy and sell price too wide", "Enter: not yet, wait for ENTER? or WATCH"
         elif not planned:
-            call, why, when = "NO BUY", "no safe stop yet", "Enter: not yet, wait for a WATCH or BUY"
+            call, why, when = "NO BUY", "no safe stop yet", "Enter: not yet, wait for ENTER? or WATCH"
         elif proven:
             call = "BUY"
         elif calm or brk:
@@ -1881,7 +1968,7 @@ class Scanner:
         else:
             call = "NO BUY"
             why = "rising too fast" if a.g15 >= 0.04 or (a.vwap and a.last >= a.vwap * 1.08) else "not a calm rise"
-            when = "Enter: not yet, wait for a WATCH or BUY"
+            when = "Enter: not yet, wait for ENTER? or WATCH"
         rank = {"NO BUY": 0, "WATCH": 1, "BUY": 2}
         al.call = call
         if planned:
@@ -1896,6 +1983,18 @@ class Scanner:
         exits = (f" · Exit: stop {fp(tr['stop'])}, sell half at {fp(tr['t1'])}, most of the rest at {fp(tr['t2'])}"
                  if tr.get("stop") and not tr.get("t1_hit") else "")
         if call == "NO BUY":
+            waiting = self.state.d.setdefault("entrywatch", {})
+            if bad:
+                waiting.pop(sym, None)
+            elif tr.get("open") and tr.get("call") == "WATCH":
+                when = (f"If you entered earlier: stop {fp(tr['stop'])}"
+                        + (f", sell half at {fp(tr['t1'])}" if not tr.get("t1_hit") else "") + " · don't enter now")
+            elif self.cfg.entry_alerts and self.cfg.upside_only and self.cfg.trade_signals:
+                level, floor = entry_levels(a, self.cfg)
+                waiting[sym] = {"d": datetime.fromtimestamp(now, NY).date().isoformat(), "t": now,
+                                "level": level, "floor": floor}
+                when = (f"Enter: not yet. Wait for a dip, then a rise back above {fp(level)}; skip if below {fp(floor)}."
+                        " I'll send ENTER? if it happens")
             al.decision = [f"❌ NO BUY: {sym} at {fp(a.last)}, {why}{tag}", line2, when]
         elif call == "WATCH":
             al.decision = [f"👀 WATCH: {sym} at {fp(a.last)}, {'calm rise' if calm else 'early breakout'}, not proven{tag}",
@@ -1946,7 +2045,7 @@ class Scanner:
             return
         day = datetime.fromtimestamp(now, NY).date().isoformat()
         book = self.state.d.setdefault("scorecard", {}).setdefault(day, {"sent": False, "alerts": []})
-        if a.kind in ("PARABOLIC", "BLACKSWAN"):
+        if a.kind in ("PARABOLIC", "BLACKSWAN", "ENTRY"):
             tr = self.state.d.get("trades", {}).get(a.symbol) or {}
             grade = next((ln.split(":", 1)[0].split(" ", 1)[-1] for ln in a.lines
                           if ln.startswith(("🔥 Double-day candidate", "⚡ Day trade"))), "")
@@ -2024,7 +2123,7 @@ class Scanner:
         paper = self.state.d.get("paper") or {}
         verdicts += [f"Paper trades so far, {g}: {p['n']}, average {pct(p['sum'] / p['n'])} after costs"
                      + (" (earned BUY)" if self.proven(g) else "")
-                     for g, p in sorted(paper.items(), key=lambda kv: -kv[1]["n"])[:6]]
+                     for g, p in sorted(paper.items(), key=lambda kv: (kv[0] != ENTRY_GROUP, -kv[1]["n"]))[:6]]
         return Alert("INFO", "", f"scorecard {day}", [summary] + verdicts + lines + [clock_line(now)], [], 3)
 
     # ---- exit watch ----
@@ -2142,6 +2241,42 @@ class Scanner:
         lines.append(f"I'll send TAKE PROFIT / SELL alerts for this · {clock_line(now)}")
         return Alert("BUY", sym, f"{setup.name} at {fp(setup.entry)}", lines, links_for(sym, u.get("exchange", "")),
                      5, setup.entry)
+
+    def entry_alert(self, sym: str, s: Series, a: Analysis, session: str, now: float, mindv: float) -> Alert | None:
+        """👀 ENTER?: a stock called NO BUY earlier today has now dipped and recovered."""
+        waiting = self.state.d["entrywatch"]
+        trades = self.state.d.setdefault("trades", {})
+        tr = trades.get(sym) or {}
+        if not self.cfg.entry_alerts or (tr.get("open") and tr.get("call") in ("WATCH", "BUY")):
+            waiting.pop(sym, None)
+            return None
+        verdict, plan = find_entry(s, a, waiting[sym], self.cfg)
+        if verdict == "failed":
+            log.info("%s entry watch over: fell below %s", sym, fp(waiting.pop(sym)["floor"]))
+            return None
+        if not plan or a.dv15 < mindv or self.catalyst_text(sym, now)[1]:
+            return None
+        ba = fetch_bid_ask(self.http, sym)
+        spread = (ba[1] - ba[0]) / ((ba[1] + ba[0]) / 2) if ba else None
+        if spread is not None and spread > self.cfg.max_spread:
+            log.info("%s entry held back: spread %.1f%% too wide", sym, spread * 100)
+            return None
+        waiting.pop(sym)
+        trades[sym] = {"d": datetime.fromtimestamp(now, NY).date().isoformat(), "ts": now, "open": True,
+                       "setup": plan.name, "entry": plan.entry, "stop": plan.stop, "t1": plan.t1, "t2": plan.t2,
+                       "high": plan.entry, "nobuy": True, "call": "WATCH"}
+        u = self.universe.get(sym, {})
+        lines = [f"{SESSION_LABEL.get(session, session)} · {u.get('exchange', '')} · {u.get('name', '')}", plan.note,
+                 f"Day {pct(a.day_gain)} · VWAP {fp(a.vwap)} · 15m $ volume {human(a.dv15)} · spread "
+                 + (f"{spread * 100:.1f}%" if spread is not None else "unknown"),
+                 f"Stop is {pct(-plan.risk_pct)} away"]
+        if self.cfg.risk_amount > 0:
+            shares = int(self.cfg.risk_amount / (plan.entry - plan.stop))
+            lines.append(f"Size to risk ${self.cfg.risk_amount:,.0f}: ~{shares:,} shares (~${shares * plan.entry:,.0f})")
+        if session != "regular":
+            lines.append("Extended hours: use limit orders only")
+        lines.append(clock_line(now))
+        return Alert("ENTRY", sym, f"{plan.note.lower()}", lines, links_for(sym, u.get("exchange", "")), 4, plan.entry)
 
     def exit_alert(self, kind: str, sym: str, tr: dict, price: float | None, reason: str, session: str,
                    now: float) -> Alert:
@@ -2457,7 +2592,7 @@ def main(argv=None) -> int:
             "THIS IS A TEST: made-up stock and prices, do not trade", clock_line(now)], [], 3, decision=[
                 f"🚪 EXIT ALL (if you own it): TEST at $0.5600{tag}",
                 "Catalyst: FDA approval, sample (2h ago) · Up-trend left: none expected, the plan is over",
-                "Exit: sell all now · enter again only on a new BUY"]))
+                "Exit: sell all now · enter again only on a new ENTER? or BUY"]))
         print("Test alert sent to:", ", ".join(notifier.channels) or "log only (no channels configured)")
         return 0 if notifier.channels else 1
 
@@ -2477,7 +2612,7 @@ def main(argv=None) -> int:
         return 2
 
     end = time.time() + args.duration
-    first = True
+    last_session, loaded = None, time.time()
     while True:
         started = time.time()
         session = args.session or session_at(started)
@@ -2485,17 +2620,22 @@ def main(argv=None) -> int:
             log.info("Session ended.")
             break
         try:
+            notifier.resend()
+            if started - loaded > 3600:          # long runs: keep the stock list and prices fresh
+                loaded = started
+                scanner.load_universe()
             alerts = scanner.cycle()
             log.info("Cycle done in %.0fs · %d alerts · %s", time.time() - started, len(alerts), scanner.health_line())
         except Exception:  # keep the loop alive; one bad response shouldn't kill the run
             log.exception("Cycle failed")
-        if first:
+        if session != last_session:
             scanner.notices(session, time.time())
-            first = False
+            last_session = session
         state.save()
         if args.once or time.time() + cfg.cycle_seconds > end:
             break
         time.sleep(max(5, cfg.cycle_seconds - (time.time() - started)))
+    notifier.resend()
     state.save()
     return 0
 

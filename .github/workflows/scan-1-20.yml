@@ -29,7 +29,7 @@ permissions:
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 100
+    timeout-minutes: 320
     env:
       TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN || secrets.BSWANPARA_BOT }}
       TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
@@ -89,7 +89,7 @@ jobs:
 
       - name: Scan
         run: |
-          ARGS="--duration 5400"
+          ARGS="--duration 18000"
           if [ "${{ inputs.test_alert }}" = "true" ]; then
             ARGS="--test-alert"
           elif [ -n "${{ inputs.force_session }}" ] && [ "${{ inputs.force_session }}" != "auto" ]; then

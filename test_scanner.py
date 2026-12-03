@@ -1096,6 +1096,119 @@ class TestDecision(unittest.TestCase):
         self.assertEqual([x.replace("<b>", "").replace("</b>", "") for x in sent[0].split("\n")[:3]], al.decision)
 
 
+class TestEntryAfterDip(unittest.TestCase):
+    """NO BUY, then a dip that holds and a rise back: one ENTER? alert with a plan."""
+
+    def bars(self, after, vol=None):
+        path = [0.50] * 20 + [0.50 + 0.01 * i for i in range(1, 11)] + after
+        vols = [5_000] * 30 + (vol or [5_000] * (len(after) - 1) + [60_000])
+        t0, out, prev = NOW - 60 * 30, [], path[0]
+        for i, (p, v) in enumerate(zip(path, vols)):
+            out.append((int(t0 + 60 * i), prev, max(prev, p), min(prev, p), p, v)); prev = p
+        s = series_from(out, prev=0.45, sym="XX")
+        return s, S.analyze(s, 0.45)
+
+    W = {"t": NOW - 60, "level": 0.60, "floor": 0.53}
+    GOOD = [0.59, 0.58, 0.57, 0.58, 0.605]
+
+    def verdict(self, after, vol=None):
+        return S.find_entry(*self.bars(after, vol), self.W, S.Config())
+
+    def test_rule(self):
+        v, plan = self.verdict(self.GOOD)
+        self.assertEqual(v, "enter")
+        self.assertAlmostEqual(plan.stop, 0.57 * 0.99)
+        self.assertTrue(plan.stop < plan.entry < plan.t1 < plan.t2)
+        self.assertEqual(self.verdict([0.58, 0.52, 0.55, 0.58, 0.605])[0], "failed")      # lost the skip line
+        self.assertEqual(self.verdict([0.60, 0.598, 0.599, 0.60, 0.605])[0], "wait")      # no real dip
+        self.assertEqual(self.verdict([0.59, 0.58, 0.57, 0.58, 0.59])[0], "wait")         # not back above yet
+        self.assertEqual(self.verdict([0.59, 0.58, 0.57, 0.58, 0.65])[0], "wait")         # too far above: chasing
+        self.assertEqual(self.verdict(self.GOOD, [5_000] * 5)[0], "wait")                 # no volume pick-up
+        self.assertEqual(self.verdict([0.57, 0.605])[0], "wait")                          # too few bars
+
+    def test_levels(self):
+        a = S.Analysis.__new__(S.Analysis)
+        for a.last, a.vwap in ((1.0, 0.9), (1.0, 0.5), (1.0, None), (1.0, 1.0)):
+            level, floor = S.entry_levels(a, S.Config())
+            self.assertTrue(0.8 <= floor < level)
+
+    def go(self, d, bidask=(0.600, 0.605), cat=None, paper=None, tr=None):
+        sc, http, st = make_scanner(None, d)
+        sc.cfg.upside_only = True
+        s, a = self.bars(self.GOOD)
+        sc.analysis["XX"] = a
+        st.d["entrywatch"] = {"XX": dict(self.W)}
+        st.d["paper"] = paper or {}
+        if cat:
+            st.d["catalysts"]["XX"] = [cat]
+        if tr:
+            st.d["trades"]["XX"] = tr
+        old, S.fetch_bid_ask = S.fetch_bid_ask, lambda *_: bidask
+        try:
+            al = sc.entry_alert("XX", s, a, "regular", NOW, 0)
+        finally:
+            S.fetch_bid_ask = old
+        if al:
+            sc.decide(al, "regular", NOW)
+            sc.score_record(al, NOW)
+        return sc, st, al
+
+    def test_alert_plan_and_paper_group(self):
+        with tempfile.TemporaryDirectory() as d:
+            sc, st, al = self.go(d)
+            self.assertEqual((al.call, al.groups, len(al.decision)), ("WATCH", [S.ENTRY_GROUP], 3))
+            self.assertIn("ENTER?", al.decision[0])
+            self.assertIn("Exit: stop", al.decision[2])
+            self.assertNotIn("XX", st.d["entrywatch"])                    # one alert, not one per cycle
+            self.assertTrue(st.d["trades"]["XX"]["open"])                 # exits follow
+            rec = next(iter(st.d["scorecard"].values()))["alerts"][0]
+            self.assertEqual((rec["groups"], bool(rec["plan"])), ([S.ENTRY_GROUP], True))
+
+    def test_held_back(self):
+        bad = {"kind": "bearish", "w": 3, "title": "Public offering", "src": "SEC", "url": "", "ts": NOW - 60}
+        for kw in ({"bidask": (0.5, 0.6)}, {"cat": bad},
+                   {"tr": {"open": True, "call": "WATCH", "ts": NOW, "entry": 0.6, "stop": 0.5}}):
+            with tempfile.TemporaryDirectory() as d:
+                self.assertIsNone(self.go(d, **kw)[2], kw)
+
+    def test_buy_still_locked_until_earned(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(self.go(d, paper={S.ENTRY_GROUP: {"n": 120, "sum": 6.0, "sq": 0.9}})[2].call, "BUY")
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(self.go(d, paper={"calm rise": {"n": 120, "sum": 6.0, "sq": 0.9}})[2].call, "WATCH")
+
+    def test_end_to_end_cycle(self):
+        with tempfile.TemporaryDirectory() as d:
+            sc, http, st = make_scanner(None, d)
+            sc.cfg.upside_only, sc.cfg.exit_alerts = True, False
+            sc.load_universe()
+            rokt = next(a for a in sc.cycle() if a.symbol == "ROKT")
+            self.assertEqual(rokt.call, "NO BUY")
+            self.assertIn("ROKT", st.d["entrywatch"])
+            self.assertRegex(rokt.decision[2], r"above \$.*skip if below \$")
+            sc.catalyst_text = lambda sym, now: ("BAD NEWS: offering", True)
+            sc.decide(rokt, "regular", NOW)                               # bad news: no price, watch dropped
+            self.assertNotIn("above", rokt.decision[2])
+            self.assertNotIn("ROKT", st.d["entrywatch"])
+
+    def test_failed_message_is_resent_once(self):
+        with tempfile.TemporaryDirectory() as d:
+            sc, http, st = make_scanner(None, d)
+            n, up, sent = S.Notifier(sc.cfg, http), [False], []
+            n.channels, n.outbox = ["telegram"], st.d["outbox"]
+            http.post = lambda url, json_body=None, **k: bool(up[0] and (sent.append(json_body["text"]) or True))
+            n.send(S.Alert("STOP", "XX", "t", ["x"], [], 5, 0.5))
+            n.resend()
+            self.assertEqual((len(sent), len(st.d["outbox"])), (0, 1))
+            up[0] = True
+            n.resend(); n.resend()
+            self.assertEqual((len(sent), st.d["outbox"]), (1, []))
+            self.assertIn("Delayed", sent[0])
+            st.d["outbox"].append({"t": S.time.time() - 7200, "text": "old"})
+            n.resend()
+            self.assertEqual((len(sent), st.d["outbox"]), (1, []))        # too old to be useful
+
+
 class TestExpectedLeft(unittest.TestCase):
     """The "expected left" line: how much further stocks already this far up really went."""
     DATA = {"table": {
