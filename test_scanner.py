@@ -1485,3 +1485,69 @@ class TestWhatIsBehindIt(unittest.TestCase):
         self.assertEqual(S.form_words("8-K", "1.01,9.01"), "Material agreement")
         self.assertEqual(S.form_words("424B5"), "share sale prospectus")
         self.assertEqual(S.trading_days_back(S.date(2026, 12, 7), 2), S.date(2026, 12, 3))
+
+
+class AskHttp(ExplainHttp):
+    """Telegram messages to the bot + a live Nasdaq quote for any ticker."""
+
+    def __init__(self, texts, chat="C"):
+        super().__init__()
+        self.updates = [{"update_id": 100 + i, "message": {"chat": {"id": chat}, "text": t, "date": int(NOW) - 30}}
+                        for i, t in enumerate(texts)]
+        self.offsets = []
+
+    def get_json(self, url, params=None, headers=None, source="web", timeout=20):
+        if url.endswith("/getUpdates"):
+            self.offsets.append(params.get("offset"))
+            return {"ok": True, "result": [u for u in self.updates if u["update_id"] >= (params.get("offset") or 0)]}
+        if url.endswith("/ROKT/info"):
+            return {"data": {"companyName": "Rocket Bio Inc. Common Stock", "exchange": "NASDAQ-CM",
+                             "marketStatus": "Pre-Market",
+                             "primaryData": {"lastSalePrice": "$1.01", "netChange": "+0.61", "volume": "3,000,000",
+                                             "lastTradeTimestamp": "Nov 9, 2026 8:29 AM ET"},
+                             "secondaryData": {"lastSalePrice": "$0.40",
+                                               "lastTradeTimestamp": "Closed at Nov 6, 2026 4:00 PM ET"}}}
+        return super().get_json(url, params, headers, source, timeout)
+
+
+class TestAskTheBot(unittest.TestCase):
+    """Send the bot a ticker any time (alert or not) and get what is behind the move."""
+
+    def make(self, d, http):
+        sc, http, st = make_scanner(http, d)
+        sc.cfg.commands = True
+        sc.load_universe()
+        return sc, http, st
+
+    def test_ticker_gets_a_report(self):
+        with tempfile.TemporaryDirectory() as d:
+            sc, http, st = self.make(d, AskHttp(["why rokt", "help"]))
+            self.assertEqual(sc.poll_commands(NOW), 2)
+            sent = " ".join(str(b) for _, b, _, _ in http.sent if b)
+            self.assertIn("CHECK: ROKT", sent)
+            self.assertIn("+152% vs the last close $0.4000", sent)
+            self.assertIn("Rocket Bio Announces FDA Approval", sent)
+            self.assertIn("✅ REAL NEWS", sent)
+            self.assertIn("Send a ticker to check it", sent)
+            self.assertEqual(st.d["tg_offset"], 102)
+            n = len(http.sent)
+            self.assertEqual(sc.poll_commands(NOW), 0)                           # each message answered once
+            self.assertEqual(len(http.sent), n)
+
+    def test_other_chats_are_ignored(self):
+        with tempfile.TemporaryDirectory() as d:
+            sc, http, st = self.make(d, AskHttp(["ROKT"], chat="someone-else"))
+            self.assertEqual(sc.poll_commands(NOW), 0)
+            self.assertFalse(http.sent)
+
+    def test_off_by_default(self):
+        with tempfile.TemporaryDirectory() as d:
+            sc, http, st = make_scanner(AskHttp(["ROKT"]), d)
+            self.assertEqual(sc.poll_commands(NOW), 0)
+            self.assertEqual(http.offsets, [])
+
+    def test_ticker_forms(self):
+        for text in ("BFLR", "why BFLR", "$bflr?", "/check BFLR", "news: BFLR"):
+            m = S.TICKER_ASK.fullmatch(text)
+            self.assertTrue(m and m.group(1).upper() == "BFLR", text)
+        self.assertIsNone(S.TICKER_ASK.fullmatch("what is going on with the market today"))

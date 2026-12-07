@@ -135,6 +135,8 @@ class Config:
         self.max_deep_scans = _envi("MAX_DEEP_SCANS", 40)
         self.fallback_per_cycle = _envi("FALLBACK_SCANS_PER_CYCLE", 80)
         self.heartbeat = _env("HEARTBEAT", "on").lower() != "off"
+        # answer "BFLR" / "why BFLR" / "list" sent to the bot (turn on in ONE scanner only: both share the bot)
+        self.commands = _env("TELEGRAM_COMMANDS", "off").lower() == "on"
         # buy / sell signals
         self.trade_signals = _env("TRADE_SIGNALS", "on").lower() != "off"
         self.max_risk_pct = _envf("MAX_RISK_PCT", 0.20)      # widest allowed entry→stop distance
@@ -746,12 +748,19 @@ def fetch_headlines(http: Http, sym: str, name: str = "") -> list[dict]:
         url = r.get("url") or ""
         out.append({"title": html.unescape(str(r.get("title") or "")).strip(), "src": src, "ts": ts,
                     "url": ("https://www.nasdaq.com" + url) if url.startswith("/") else url, "exact": False})
-    seen, uniq = set(), []
+    seen: dict[str, dict] = {}
+    uniq = []
     for h in sorted(out, key=lambda h: -h["ts"]):
         k = re.sub(r"\W+", "", h["title"].lower())[:60]
-        if h["title"] and k not in seen and (not name or about_company(h["title"], sym, name)):
-            seen.add(k)
-            uniq.append(h)
+        if not h["title"] or (name and not about_company(h["title"], sym, name)):
+            continue
+        if k in seen:
+            # the same story twice (Yahoo + Nasdaq): keep the exact time, but credit the company's own source
+            if h["src"] in CONFIRM_SOURCES and seen[k]["src"] not in CONFIRM_SOURCES:
+                seen[k]["src"] = h["src"]
+            continue
+        seen[k] = h
+        uniq.append(h)
     return uniq
 
 
@@ -798,6 +807,41 @@ def pump_flags(filings: list[dict] | None, splits: list[dict], today: date) -> l
         if 0 <= age <= 60 and sp.get("factor", 1) > 1:
             flags.append(f"{sp['ratio']} reverse split on {sp['d']}")
     return flags
+
+
+def fetch_cik(http: Http, sym: str, ua: str) -> str | None:
+    """SEC company number for any ticker, from EDGAR's company search (also finds renamed companies:
+    BFLR = FingerMotion / FNGR, 7 Dec 2026). Used when the stock is outside the scanner's own list."""
+    data = http.get_json("https://efts.sec.gov/LATEST/search-index", params={"keysTyped": sym},
+                         headers={"User-Agent": ua or "PennyScanner/1.0"}, source="sec", timeout=15)
+    for hit in (((data or {}).get("hits") or {}).get("hits") or []):
+        src = hit.get("_source") or {}
+        tickers = {t.strip().upper() for t in str(src.get("tickers") or "").split(",")}
+        if sym.upper() in tickers or f"({sym.upper()}" in str(src.get("entity", "")).upper():
+            return str(hit.get("_id") or "").lstrip("0") or None
+    return None
+
+
+def fetch_quote(http: Http, sym: str) -> dict | None:
+    """Live quote in any session (overnight / pre / regular / after) from Nasdaq: price, % vs the last
+    close, shares traded this session, last trade time, and the last regular close."""
+    data = http.get_json(f"https://api.nasdaq.com/api/quote/{sym}/info",
+                         params={"assetclass": "stocks"}, headers=NASDAQ_HEADERS, source="nasdaq", timeout=10)
+    dd = (data or {}).get("data") or {}
+    pd, sd = dd.get("primaryData") or {}, dd.get("secondaryData") or {}
+    px = to_float(pd.get("lastSalePrice"))
+    if not px:
+        return None
+    chg = to_float(pd.get("netChange"))
+    close = to_float(sd.get("lastSalePrice")) if "Closed" in str(sd.get("lastTradeTimestamp") or "") else None
+    base = px - chg if chg is not None and px - chg > 0 else close
+    return {"name": (dd.get("companyName") or "").strip(), "exchange": dd.get("exchange") or "",
+            "status": dd.get("marketStatus") or "", "price": px, "base": base,
+            "pct": (px / base - 1) if base else None, "volume": to_float(pd.get("volume")),
+            "ts": parse_nasdaq_time(pd.get("lastTradeTimestamp")), "close": close}
+
+
+TICKER_ASK = re.compile(r"/?(?:WHY|CHECK|NEWS|WHAT)?[\s:]*\$?([A-Z]{1,5})\s*\??", re.I)
 
 
 def fetch_night_prices(http: Http, symbols: list[str]) -> dict[str, float]:
@@ -1442,7 +1486,8 @@ SEC_ITEMS = {
     "3.02": ("bearish", 2, "Unregistered share sale (dilution)"), "3.03": ("bearish", 1, "Shareholder rights changed"),
     "4.01": ("bearish", 2, "Auditor change"), "4.02": ("blackswan", 4, "Past financials unreliable"),
     "5.01": ("bullish", 3, "Change in control"), "5.02": ("neutral", 1, "Officer / director change"),
-    "5.03": ("neutral", 1, "Charter change (often reverse split)"), "7.01": ("neutral", 1, "Reg FD disclosure"),
+    "5.03": ("neutral", 1, "Charter change (often reverse split)"), "5.07": ("neutral", 1, "Shareholder vote results"),
+    "7.01": ("neutral", 1, "Reg FD disclosure"),
     "8.01": ("neutral", 1, "Other events"),
 }
 SEC_FORMS = {
@@ -1671,17 +1716,18 @@ class State:
 
 EMOJI = {"PARABOLIC": "🚀", "CATALYST": "⚡", "BLACKSWAN": "🦢", "HALT": "⛔", "CRASH": "📉", "INFO": "🟢", "WARN": "⚠️",
          "BUY": "✅", "TRIM": "💰", "SELL": "🔻", "STOP": "🛑", "RUNNER": "🔥", "EXIT": "🚪", "ENTRY": "👀",
-         "OVERNIGHT": "🌙", "CONFIRMED": "📰", "NEWSLIST": "📋"}
+         "OVERNIGHT": "🌙", "CONFIRMED": "📰", "NEWSLIST": "📋", "QUERY": "🔎"}
 LABEL = {"PARABOLIC": "PARABOLIC", "CATALYST": "CATALYST", "BLACKSWAN": "BLACK SWAN", "HALT": "HALT",
          "CRASH": "CRASH", "INFO": "Scanner", "WARN": "Scanner warning",
          "BUY": "BUY SETUP", "TRIM": "TAKE PROFIT", "SELL": "SELL", "STOP": "STOP HIT", "RUNNER": "RUNNER WATCH",
          "EXIT": "EXIT / SELL", "ENTRY": "ENTER?", "OVERNIGHT": "OVERNIGHT MOVER",
-         "CONFIRMED": "CONFIRMED NEWS", "NEWSLIST": "CONFIRMED-NEWS LIST"}
+         "CONFIRMED": "CONFIRMED NEWS", "NEWSLIST": "CONFIRMED-NEWS LIST", "QUERY": "CHECK"}
 NTFY_TAGS = {"PARABOLIC": "rocket", "CATALYST": "zap", "BLACKSWAN": "swan", "HALT": "no_entry",
              "CRASH": "chart_with_downwards_trend", "INFO": "green_circle", "WARN": "warning",
              "BUY": "white_check_mark", "TRIM": "moneybag", "SELL": "small_red_triangle_down", "STOP": "octagonal_sign",
              "RUNNER": "fire", "EXIT": "door", "ENTRY": "eyes",
-             "OVERNIGHT": "crescent_moon", "CONFIRMED": "newspaper", "NEWSLIST": "clipboard"}
+             "OVERNIGHT": "crescent_moon", "CONFIRMED": "newspaper", "NEWSLIST": "clipboard",
+             "QUERY": "mag"}
 
 
 @dataclass
@@ -1976,13 +2022,19 @@ class Scanner:
             return None, "pump risk: " + "; ".join(flags)
         return max(good, key=lambda c: (c["w"], c["ts"])), "ok"
 
-    def cik_for(self, sym: str) -> str | None:
-        return next((k for k, v in self.cik_map.items() if v == sym), None)
+    def cik_for(self, sym: str, lookup: bool = False) -> str | None:
+        cik = next((k for k, v in self.cik_map.items() if v == sym), None)
+        if cik or not lookup:
+            return cik
+        extra = self.state.d.setdefault("cik_extra", {})
+        if sym not in extra:
+            extra[sym] = fetch_cik(self.http, sym, self.cfg.sec_ua)
+        return extra[sym]
 
     def filings_for(self, sym: str, now: float) -> list[dict] | None:
         """The company's SEC filings (newest first, cached for the trading day); 6-K / 8-K from the last
         3 days carry a 'title' saying what they are about."""
-        cik = self.cik_for(sym)
+        cik = self.cik_for(sym, lookup=sym in self.state.d.get("cik_extra", {}))
         if not cik:
             return None
         td = trade_day(now)
@@ -2008,7 +2060,7 @@ class Scanner:
                 f["title"] = fetch_filing_title(self.http, cik, f.get("acc", ""), f.get("doc", ""), self.cfg.sec_ua)
         return hit["f"]
 
-    def explain(self, sym: str, now: float) -> dict:
+    def explain(self, sym: str, now: float, name: str = "") -> dict:
         """What is behind a move: the stock's own headlines and SEC filings from the last 3 days, and any
         pump-and-dump signs. {"summary": one line for the decision, "lines": [news, filings, pump signs]}.
         Wire releases and filing summaries found here are stored as catalysts, so the confirmed list sees them."""
@@ -2019,7 +2071,7 @@ class Scanner:
         td = trade_day(now)
         since = trading_days_back(td, 2)        # the last two sessions + today (Monday: from Thursday)
         since_ts = datetime.combine(since, dtime(0, 0), NY).timestamp()
-        heads = [h for h in fetch_headlines(self.http, sym, self.universe.get(sym, {}).get("name", ""))
+        heads = [h for h in fetch_headlines(self.http, sym, self.universe.get(sym, {}).get("name", "") or name)
                  if since_ts <= h["ts"] <= now]
         best_good = best_bad = None
         for h in heads:
@@ -2061,7 +2113,8 @@ class Scanner:
         lines = [f"📰 News {span}: " + (" · ".join(news) if news else "none"),
                  f"📄 SEC filings {span}: " + (" · ".join(fdesc(f) for f in recent[:3]) if recent
                                                else "none" if fl is not None
-                                               else "SEC unavailable" if not self.cik_map else "not checked (no SEC record)")]
+                                               else "SEC unavailable" if not (self.cik_map or self.cik_for(sym, True))
+                                               else "not checked (no SEC record)")]
         if flags is None:
             lines.append("Pump signs: SEC history unavailable")
         elif flags:
@@ -2142,6 +2195,99 @@ class Scanner:
                          f"{datetime.fromtimestamp(r['t'], UK):%H:%M} UK) · {r['title'][:70]} [{r['src']}]")
         lines.append(clock_line(now))
         return Alert("NEWSLIST", "", "today", lines, [], 3)
+
+    def why_report(self, sym: str, now: float) -> Alert:
+        """🔎 A quick check on any stock, alert or not: live price and move, its own news and SEC filings,
+        pump-and-dump signs, and a one-line verdict."""
+        sym = sym.upper()
+        q = fetch_quote(self.http, sym)
+        if not q:
+            return Alert("QUERY", sym, "not found", [f"No live quote for {sym} on Nasdaq / NYSE", clock_line(now)], [], 3)
+        self.cik_for(sym, lookup=True)
+        ex = self.explain(sym, now, q["name"])
+        cat, why = self.confirmed_catalyst(sym, now)
+        flag_line = next((ln for ln in ex["lines"] if "Pump signs" in ln), "")
+        if cat:
+            verdict = f"✅ REAL NEWS: {cat['title'][:90]}"
+        elif ex["summary"].startswith("BAD NEWS"):
+            verdict = "❌ " + ex["summary"]
+        elif flag_line.startswith("⚠️"):
+            verdict = "⚠️ PUMP SIGNS: " + flag_line.split(": ", 1)[1][:90]
+        elif ex["summary"].startswith("none found"):
+            verdict = "❓ NO NEWS FOUND: momentum or a pump, size carefully"
+        else:
+            verdict = "❓ NEWS, NOT CONFIRMED: " + ("weak or promotional news" if "Pump signs: none" in flag_line
+                                                  else "not the company's own strong news")
+        t = datetime.fromtimestamp(q["ts"], NY) if q["ts"] else None
+        dv = q["volume"] * q["price"] if q["volume"] else None
+        lines = [f"{q['status']} · {q['exchange']}",
+                 f"Price {fp(q['price'])} ({pct(q['pct'])} vs the last close {fp(q['base'])})"
+                 + (f" · {human(q['volume'])} shares (${human(dv)}) this session" if q["volume"] else "")
+                 + (f" · last trade {t:%a %H:%M} ET" if t else "")]
+        lines += ex["lines"]
+        lines.append(clock_line(now))
+        u = {"exchange": q["exchange"].split("-")[0]}
+        al = Alert("QUERY", sym, f"{q['name'][:60]}", lines, links_for(sym, u["exchange"])[:2], 3, q["price"])
+        al.decision = [f"{verdict} · {sym} {pct(q['pct'])} at {fp(q['price'])}", f"Catalyst: {ex['summary']}"]
+        return al
+
+    def poll_commands(self, now: float) -> int:
+        """Answer messages sent to the bot from YOUR chat only: a ticker ('BFLR', 'why BFLR', '$BFLR?'),
+        'list' (today's confirmed-news list) or 'help'. Returns how many were answered."""
+        if not (self.cfg.commands and self.cfg.telegram_token and self.cfg.telegram_chat):
+            return 0
+        off = self.state.d.get("tg_offset", 0)
+        data = self.http.get_json(f"https://api.telegram.org/bot{self.cfg.telegram_token}/getUpdates",
+                                  params={"offset": off, "timeout": 0, "allowed_updates": '["message"]'},
+                                  source="telegram", timeout=15)
+        done = 0
+        for upd in (data or {}).get("result") or []:
+            self.state.d["tg_offset"] = max(self.state.d.get("tg_offset", 0), int(upd.get("update_id", 0)) + 1)
+            msg = upd.get("message") or {}
+            if str((msg.get("chat") or {}).get("id")) != str(self.cfg.telegram_chat):
+                continue                                   # never answer anyone else
+            text = (msg.get("text") or "").strip()
+            late = now - float(msg.get("date") or now)
+            if late > 3600:
+                continue                                   # old chat history: don't answer hours later
+            note = [f"(asked {age_str(late)}, answered now)"] if late > 300 else []
+            word = text.lower().lstrip("/")
+            try:
+                if word in ("list", "news", "today"):
+                    al = self.news_list(now)
+                elif word in ("help", "start", ""):
+                    al = Alert("QUERY", "", "how to ask", [
+                        "Send a ticker to check it: BFLR · why BFLR · $BFLR?",
+                        "You get: price + move (any session), its own news, SEC filings, pump signs, a verdict",
+                        "list = today's confirmed-news list", clock_line(now)], [], 2)
+                else:
+                    m = TICKER_ASK.fullmatch(text)
+                    al = (self.why_report(m.group(1), now) if m else
+                          Alert("QUERY", "", "not understood", [f"'{text[:40]}': send a ticker, e.g. BFLR, or 'help'"], [], 2))
+            except Exception:                              # one bad lookup must not stop the scan
+                log.exception("Command %r failed", text)
+                al = Alert("QUERY", "", "lookup failed", [f"Couldn't check '{text[:40]}' just now, try again"], [], 2)
+            al.lines = note + al.lines
+            self.notifier.send(al)
+            done += 1
+            if done >= 5:
+                break
+        return done
+
+    def wait(self, seconds: float) -> None:
+        """Sleep between cycles, answering your questions every ~10 s meanwhile."""
+        end = time.time() + max(0.0, seconds)
+        while True:
+            if self.cfg.commands:
+                try:
+                    if self.poll_commands(time.time()):
+                        self.state.save()
+                except Exception:
+                    log.exception("Telegram command check failed")
+            left = end - time.time()
+            if left <= 0:
+                return
+            time.sleep(min(10.0, left) if self.cfg.commands else left)
 
     def night_scan(self, now: float) -> list[Alert]:
         """Overnight (23/5, 21:00–04:00 ET): every stock's Nasdaq price against the last regular close.
@@ -3150,6 +3296,7 @@ def main(argv=None) -> int:
                     help="force a session (testing outside market hours)")
     ap.add_argument("--state", default="state.json")
     ap.add_argument("--test-alert", action="store_true", help="send a sample alert to every channel and exit")
+    ap.add_argument("--why", metavar="TICKER", help="quick check on one stock: price, news, filings, pump signs")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
@@ -3188,6 +3335,14 @@ def main(argv=None) -> int:
         print("Test alert sent to:", ", ".join(notifier.channels) or "log only (no channels configured)")
         return 0 if notifier.channels else 1
 
+    if args.why:
+        scanner = Scanner(cfg, http, State(Path(args.state)), notifier)
+        al = scanner.why_report(args.why, time.time())
+        print("\n".join([f"{EMOJI[al.kind]} {al.symbol} — {al.title}"] + al.decision + al.lines))
+        if notifier.channels:
+            notifier.send(al)
+        return 0
+
     if args.session is None and session_at(time.time()) is None:
         nxt = next_session_start(time.time(), within=15 * 60)
         if nxt is None:
@@ -3220,7 +3375,7 @@ def main(argv=None) -> int:
             log.info("Trading pause — waiting until %s", clock_line(nxt))
             notifier.resend()
             state.save()
-            time.sleep(max(5, nxt - time.time()))
+            scanner.wait(max(5, nxt - time.time()))
             continue
         try:
             notifier.resend()
@@ -3237,7 +3392,7 @@ def main(argv=None) -> int:
         state.save()
         if args.once or time.time() + cfg.cycle_seconds > end:
             break
-        time.sleep(max(5, cfg.cycle_seconds - (time.time() - started)))
+        scanner.wait(max(5, cfg.cycle_seconds - (time.time() - started)))
     notifier.resend()
     state.save()
     return 0

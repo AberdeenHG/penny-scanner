@@ -41,6 +41,8 @@ jobs:
       SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
       # Optional tuning — set under Settings → Secrets and variables → Actions → Variables
       SCANNER_NAME: "Under $1"
+      # answer tickers sent to the bot (only this scanner, so you get one reply)
+      TELEGRAM_COMMANDS: "on"
       MAX_PRICE: "1"
       EXCHANGES: ${{ vars.EXCHANGES }}
       PARABOLIC_SCORE: ${{ vars.PARABOLIC_SCORE }}
