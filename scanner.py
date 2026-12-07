@@ -14,6 +14,8 @@ Catches:
   ⛔ HALT        trading halts (news pending, volatility pause, regulatory)
   📉 CRASH       sudden collapse on volume
   🌙 OVERNIGHT   +20% in the overnight session on real trades (WATCH only, premarket re-checks)
+  📰 CONFIRMED   a mover with real news (company's own SEC filing / wire release, strong type, no share
+                 sale in 30 days or reverse split in 60) → also on the day's 📋 confirmed-news list
   🚪 EXIT        a stock flagged PARABOLIC / BLACK SWAN (last 5 days) is now in a confirmed
                  downtrend with no recovery sign — consider selling / exiting
 
@@ -607,6 +609,54 @@ def split_adjusted_prev(prev: float, last: float, splits: list[dict], today: str
         if (r >= 2.5 or r <= 0.4) and abs(math.log(last / nasdaq_prev)) < abs(move):
             return nasdaq_prev, "Yahoo and Nasdaq previous close disagree (likely a split) — using Nasdaq's"
     return None
+
+
+# Share sales a pump usually rides on: registrations and prospectuses (S-1/S-3/F-1/F-3/424B…) and 8-K item
+# 3.02 (unregistered sale). Checked in the company's own SEC filing history, not just the live feed.
+DILUTION_FORMS = ("S-1", "S-3", "F-1", "F-3", "424B")
+CONFIRM_SOURCES = ("SEC", "GlobeNewswire", "PR Newswire")   # the company's own filing or wire release
+
+
+def fetch_recent_filings(http: Http, cik: str, ua: str) -> list[dict] | None:
+    """[{form, date, items}] from SEC EDGAR's submissions file (newest first), or None if unreachable."""
+    data = http.get_json(f"https://data.sec.gov/submissions/CIK{str(cik).zfill(10)}.json",
+                         headers={"User-Agent": ua or "PennyScanner/1.0", "Accept-Encoding": "gzip, deflate"},
+                         source="sec", timeout=20)
+    rec = (((data or {}).get("filings") or {}).get("recent")) if isinstance(data, dict) else None
+    if not rec or "form" not in rec:
+        return None
+    n = len(rec["form"])
+    def col(k):
+        v = rec.get(k) or []
+        return v if len(v) >= n else [""] * n
+    return [{"form": f, "date": d, "items": i} for f, d, i in zip(rec["form"], col("filingDate"), col("items"))]
+
+
+def pump_flags(filings: list[dict] | None, splits: list[dict], today: date) -> list[str] | None:
+    """Pump-and-dump warning signs: a share sale in the last 30 days or a reverse split in the last 60.
+    None when the SEC history is unavailable (then nothing can be confirmed)."""
+    if filings is None:
+        return None
+    flags = []
+    for f in filings:
+        try:
+            age = (today - date.fromisoformat(f["date"])).days
+        except ValueError:
+            continue
+        if age > 30:
+            continue
+        form = (f["form"] or "").upper()
+        if form.startswith(DILUTION_FORMS) or (form.startswith("8-K") and "3.02" in (f["items"] or "")):
+            flags.append(f"share sale filed {f['date']} ({f['form']})")
+            break
+    for sp in splits or []:
+        try:
+            age = (today - date.fromisoformat(sp["d"])).days
+        except ValueError:
+            continue
+        if 0 <= age <= 60 and sp.get("factor", 1) > 1:
+            flags.append(f"{sp['ratio']} reverse split on {sp['d']}")
+    return flags
 
 
 def fetch_night_prices(http: Http, symbols: list[str]) -> dict[str, float]:
@@ -1432,6 +1482,8 @@ class State:
         self.d["watch"] = {s: w for s, w in self.d.get("watch", {}).items() if now - w["t"] < watch_days * 86400}
         cutoff = (datetime.fromtimestamp(now, NY).date() - timedelta(days=5)).isoformat()
         self.d["scorecard"] = {d: b for d, b in self.d.get("scorecard", {}).items() if d >= cutoff}
+        self.d["confirmed"] = {d: b for d, b in self.d.get("confirmed", {}).items() if d >= cutoff}
+        self.d["filings"] = {s: f for s, f in self.d.get("filings", {}).items() if f.get("d", "") >= cutoff}
 
     def watch(self, kind: str, sym: str, price: float | None, now: float) -> None:
         """Put a PARABOLIC / BLACK SWAN stock on the exit watchlist (a new alert restarts the watch)."""
@@ -1477,16 +1529,17 @@ class State:
 
 EMOJI = {"PARABOLIC": "🚀", "CATALYST": "⚡", "BLACKSWAN": "🦢", "HALT": "⛔", "CRASH": "📉", "INFO": "🟢", "WARN": "⚠️",
          "BUY": "✅", "TRIM": "💰", "SELL": "🔻", "STOP": "🛑", "RUNNER": "🔥", "EXIT": "🚪", "ENTRY": "👀",
-         "OVERNIGHT": "🌙"}
+         "OVERNIGHT": "🌙", "CONFIRMED": "📰", "NEWSLIST": "📋"}
 LABEL = {"PARABOLIC": "PARABOLIC", "CATALYST": "CATALYST", "BLACKSWAN": "BLACK SWAN", "HALT": "HALT",
          "CRASH": "CRASH", "INFO": "Scanner", "WARN": "Scanner warning",
          "BUY": "BUY SETUP", "TRIM": "TAKE PROFIT", "SELL": "SELL", "STOP": "STOP HIT", "RUNNER": "RUNNER WATCH",
-         "EXIT": "EXIT / SELL", "ENTRY": "ENTER?", "OVERNIGHT": "OVERNIGHT MOVER"}
+         "EXIT": "EXIT / SELL", "ENTRY": "ENTER?", "OVERNIGHT": "OVERNIGHT MOVER",
+         "CONFIRMED": "CONFIRMED NEWS", "NEWSLIST": "CONFIRMED-NEWS LIST"}
 NTFY_TAGS = {"PARABOLIC": "rocket", "CATALYST": "zap", "BLACKSWAN": "swan", "HALT": "no_entry",
              "CRASH": "chart_with_downwards_trend", "INFO": "green_circle", "WARN": "warning",
              "BUY": "white_check_mark", "TRIM": "moneybag", "SELL": "small_red_triangle_down", "STOP": "octagonal_sign",
              "RUNNER": "fire", "EXIT": "door", "ENTRY": "eyes",
-             "OVERNIGHT": "crescent_moon"}
+             "OVERNIGHT": "crescent_moon", "CONFIRMED": "newspaper", "NEWSLIST": "clipboard"}
 
 
 @dataclass
@@ -1760,6 +1813,80 @@ class Scanner:
             log.warning("Extended-hours volume feed unavailable — judging %s moves on price only", session)
         return known
 
+    def confirmed_catalyst(self, sym: str, now: float) -> tuple[dict | None, str]:
+        """(catalyst, why) when a mover's news is real: the company's own SEC filing or wire press release,
+        a strong bullish type (weight ≥3: FDA, buyout / merger, trial data, contract, big partner, control
+        change), from the last 24 h, no bad news alongside, and no share sale (30 days) or reverse split
+        (60 days) in its SEC history. Otherwise (None, the reason it isn't confirmed)."""
+        cats = [c for c in self.state.d["catalysts"].get(sym) or [] if 0 <= now - c["ts"] < 24 * 3600]
+        if any(c["kind"] in ("bearish", "blackswan") and c["w"] >= 2 for c in cats):
+            return None, "bad news too"
+        good = [c for c in cats if c["kind"] == "bullish" and c["w"] >= 3 and c["src"] in CONFIRM_SOURCES]
+        if not good:
+            return None, "no company filing / press release with real news"
+        cik = next((k for k, v in self.cik_map.items() if v == sym), None)
+        if not cik:
+            return None, "not in SEC's company list, so its filings can't be checked"
+        td = trade_day(now)
+        cache = self.state.d.setdefault("filings", {})
+        hit = cache.get(sym)
+        if not hit or hit.get("d") != td.isoformat():
+            fl = fetch_recent_filings(self.http, cik, self.cfg.sec_ua)
+            hit = {"d": td.isoformat(), "f": fl[:60] if fl is not None else None}
+            if fl is not None:
+                cache[sym] = hit
+        flags = pump_flags(hit["f"], self.daily_stats(sym, now).get("splits") or [], td)
+        if flags is None:
+            return None, "SEC filing history unavailable"
+        if flags:
+            return None, "pump risk: " + "; ".join(flags)
+        return max(good, key=lambda c: (c["w"], c["ts"])), "ok"
+
+    def confirmed_news(self, session: str, now: float) -> list[Alert]:
+        """📰 one alert per stock per trading day when a mover's catalyst is confirmed; the stock joins
+        today's 📋 confirmed-news list. WATCH only, like everything else until it is proven on paper."""
+        td = trade_day(now).isoformat()
+        book = self.state.d.setdefault("confirmed", {}).setdefault(td, {})
+        out = []
+        tag = f" [{self.cfg.name}]" if self.cfg.name else ""
+        for sym, (px, gain) in sorted(getattr(self, "movers", {}).items(), key=lambda x: -x[1][1]):
+            if sym in book:
+                book[sym].update({"last": px, "gain": gain})
+                continue
+            cat, why = self.confirmed_catalyst(sym, now)
+            if not cat:
+                log.info("%s %s: not on the confirmed-news list (%s)", sym, pct(gain), why)
+                continue
+            u = self.universe.get(sym, {})
+            book[sym] = {"t": now, "price": px, "gain": gain, "last": px, "title": cat["title"],
+                         "src": cat["src"], "url": cat.get("url", ""), "news_ts": cat["ts"], "session": session}
+            own = "filing" if cat["src"] == "SEC" else "press release"
+            lines = [f"{SESSION_LABEL.get(session, session)} · {u.get('exchange', '')} · {u.get('name', '')}",
+                     f"Price {fp(px)} ({pct(gain)} vs the last close)",
+                     f"News: {cat['title']}",
+                     f"Source: {cat['src']}, the company's own {own}, {age_str(now - cat['ts'])}",
+                     "Checked: no share sale in 30 days, no reverse split in 60 days, no bad news today",
+                     clock_line(now)]
+            links = ([("News", cat["url"])] if cat.get("url") else []) + links_for(sym, u.get("exchange", ""))[:2]
+            al = Alert("CONFIRMED", sym, f"{pct(gain)} to {fp(px)}, real news", lines, links, 5, px)
+            al.call = "WATCH"
+            al.decision = [f"👀 WATCH: {sym} at {fp(px)}, confirmed news, not proven{tag}",
+                           f"Catalyst: {cat['title'][:90]} ({age_str(now - cat['ts'])}) · added to today's list",
+                           "Enter: follow the stock's main alert for stop and targets"]
+            out.append(al)
+        return out
+
+    def news_list(self, now: float) -> Alert:
+        td = trade_day(now)
+        book = self.state.d.get("confirmed", {}).get(td.isoformat(), {})
+        rows = sorted(book.items(), key=lambda x: -x[1]["t"])
+        lines = [f"{td:%a %d %b} · {len(rows)} stock{'s' if len(rows) != 1 else ''} with real, checked news"]
+        for sym, r in rows:
+            lines.append(f"• {sym} {pct(r['gain'])} at {fp(r['last'])} (listed at {fp(r['price'])}, "
+                         f"{datetime.fromtimestamp(r['t'], UK):%H:%M} UK) · {r['title'][:70]} [{r['src']}]")
+        lines.append(clock_line(now))
+        return Alert("NEWSLIST", "", "today", lines, [], 3)
+
     def night_scan(self, now: float) -> list[Alert]:
         """Overnight (23/5, 21:00–04:00 ET): every stock's Nasdaq price against the last regular close.
         A +20% move (the rule that caught 13 of 14 extended-hours runners) is confirmed with a real trade
@@ -1808,6 +1935,7 @@ class Scanner:
             if dv < self.cfg.min_dv_extended:
                 log.info("%s overnight skipped: %s on only $%s traded tonight", sym, pct(gain), human(dv))
                 continue
+            self.movers[sym] = (px, gain)
             if px < hi * (1 - self.cfg.near_high):
                 log.info("%s overnight skipped: fading, %s below tonight's high %s", sym, pct(px / hi - 1), fp(hi))
                 continue
@@ -1848,6 +1976,7 @@ class Scanner:
         alerts: list[Alert] = []
         self.runner = {}
         self.split_note = {}
+        self.movers: dict[str, tuple[float, float]] = {}
         self.state.prune(now, self.cfg.exit_watch_days)
 
         # 1) catalysts first — they explain moves and can arrive before the move
@@ -1922,6 +2051,9 @@ class Scanner:
                         continue
             self.last_quick[sym] = (a.last, a.day_gain, a.g15)
             self.analysis[sym] = a
+            if a.day_gain >= self.cfg.min_day_gain and self.cfg.in_range(a.prev_close) and (
+                    a.dv15 >= (self.cfg.min_dv_extended if ext else self.cfg.min_dv_regular) or sym not in vol_known):
+                self.movers[sym] = (a.last, a.day_gain)
             self.breakout[sym] = early_breakout(s, a)
             mindv = self.cfg.min_dv_extended if ext else self.cfg.min_dv_regular
             if sym not in vol_known:
@@ -2022,6 +2154,9 @@ class Scanner:
         for a in alerts:
             self.decide(a, session, now)
 
+        # 5c) the separate list: movers whose catalyst is real and confirmed (not a pump)
+        alerts += self.confirmed_news(session, now)
+
         # 6) rank, enrich with bid/ask, send
         alerts.sort(key=lambda x: (-x.priority, -self.runner.get(x.symbol, (0.0, []))[0]))
         out, overflow = [], []
@@ -2044,6 +2179,8 @@ class Scanner:
             if a.kind in ("PARABOLIC", "CRASH", "BLACKSWAN", "OVERNIGHT"):
                 self.state.record_alert(a.kind, a.symbol, a.price, now)
             self.add_to_watch(a, now)
+        if any(a.kind == "CONFIRMED" for a in alerts):
+            self.notifier.send(self.news_list(now))
         if self.cfg.scorecard:
             for day in self.scorecard_due(session, now):
                 try:

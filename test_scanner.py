@@ -1341,3 +1341,88 @@ class TestOvernight(unittest.TestCase):
     def test_nasdaq_time_parsed(self):
         self.assertEqual(S.parse_nasdaq_time("Dec 6, 2026 9:14 PM ET"), et(2026, 12, 6, 21, 14))
         self.assertIsNone(S.parse_nasdaq_time("N/A"))
+
+
+class FilingsHttp(FakeHttp):
+    """FakeHttp plus SEC EDGAR's per-company submissions file."""
+
+    def __init__(self, forms=(), up=True):
+        super().__init__()
+        self.forms, self.up, self.sub_calls = list(forms), up, 0
+
+    def get_json(self, url, params=None, headers=None, source="web", timeout=20):
+        if "data.sec.gov/submissions/" in url:
+            self.sub_calls += 1
+            if not self.up:
+                return None
+            f = [("8-K", "2026-11-09", "1.01,9.01")] + self.forms + [("10-Q", "2026-08-12", "")]
+            return {"filings": {"recent": {"form": [x[0] for x in f], "filingDate": [x[1] for x in f],
+                                           "items": [x[2] for x in f]}}}
+        return super().get_json(url, params, headers, source, timeout)
+
+
+class TestConfirmedNews(unittest.TestCase):
+    """A separate list for movers whose catalyst is real: the company's own filing / press release,
+    strong news, and no share sale or reverse split behind it (pump-and-dump signs)."""
+
+    def run_cycle(self, http):
+        with tempfile.TemporaryDirectory() as d:
+            sc, http, st = make_scanner(http, d)
+            sc.cfg.upside_only, sc.cfg.exit_alerts = True, False
+            sc.load_universe()
+            alerts = sc.cycle()
+            again = sc.cycle()
+            return alerts, again, http, st
+
+    def test_real_fda_news_goes_on_the_list(self):
+        alerts, again, http, st = self.run_cycle(FilingsHttp())
+        conf = [a for a in alerts if a.kind == "CONFIRMED"]
+        self.assertEqual([a.symbol for a in conf], ["ROKT"])
+        text = " ".join(conf[0].lines)
+        self.assertIn("FDA Approval", text)
+        self.assertIn("GlobeNewswire, the company's own press release", text)
+        self.assertIn("no share sale in 30 days", text)
+        self.assertEqual(conf[0].call, "WATCH")
+        self.assertIn("ROKT", st.d["confirmed"]["2026-11-09"])
+        sent = " ".join(str(b) for _, b, _, _ in http.sent)
+        self.assertIn("CONFIRMED-NEWS LIST", sent)
+        self.assertIn("1 stock with real, checked news", sent)
+        self.assertFalse([a for a in again if a.kind == "CONFIRMED"])          # once per stock per day
+        self.assertEqual(http.sub_calls, 1)                                     # SEC history cached for the day
+        self.assertTrue(any(a.kind in ("PARABOLIC", "BLACKSWAN") and a.symbol == "ROKT" for a in alerts))  # main alert too
+
+    def test_recent_share_sale_keeps_it_off(self):
+        alerts, *_ = self.run_cycle(FilingsHttp([("424B5", "2026-10-28", "")]))
+        self.assertFalse([a for a in alerts if a.kind == "CONFIRMED"])
+        alerts, *_ = self.run_cycle(FilingsHttp([("8-K", "2026-11-02", "3.02,9.01")]))
+        self.assertFalse([a for a in alerts if a.kind == "CONFIRMED"])
+
+    def test_old_share_sale_is_fine(self):
+        alerts, *_ = self.run_cycle(FilingsHttp([("424B5", "2026-09-01", "")]))
+        self.assertEqual([a.symbol for a in alerts if a.kind == "CONFIRMED"], ["ROKT"])
+
+    def test_sec_history_unavailable_means_not_confirmed(self):
+        alerts, *_ = self.run_cycle(FilingsHttp(up=False))
+        self.assertFalse([a for a in alerts if a.kind == "CONFIRMED"])
+
+    def test_pump_flags(self):
+        day = S.date(2026, 11, 9)
+        self.assertEqual(S.pump_flags([], [], day), [])
+        self.assertIsNone(S.pump_flags(None, [], day))
+        self.assertIn("reverse split", S.pump_flags([], [{"d": "2026-10-01", "ratio": "1:20", "factor": 20.0}], day)[0])
+        self.assertEqual(S.pump_flags([], [{"d": "2026-06-01", "ratio": "1:20", "factor": 20.0}], day), [])
+        self.assertEqual(S.pump_flags([], [{"d": "2026-10-01", "ratio": "2:1", "factor": 0.5}], day), [])
+        self.assertIn("S-1", S.pump_flags([{"form": "S-1", "date": "2026-11-01", "items": ""}], [], day)[0])
+
+    def test_hype_headline_is_not_confirmed(self):
+        cats = {"ROKT": [{"kind": "bullish", "w": 2, "title": "Rocket Bio pivots to AI", "src": "GlobeNewswire",
+                          "url": "", "ts": NOW - 600}]}
+        with tempfile.TemporaryDirectory() as d:
+            sc, http, st = make_scanner(FilingsHttp(), d)
+            sc.load_universe()
+            st.d["catalysts"] = cats
+            self.assertIsNone(sc.confirmed_catalyst("ROKT", NOW)[0])
+            cats["ROKT"][0].update(w=4, src="Yahoo News")                     # strong, but not the company's own
+            self.assertIsNone(sc.confirmed_catalyst("ROKT", NOW)[0])
+            cats["ROKT"][0].update(src="SEC")
+            self.assertIsNotNone(sc.confirmed_catalyst("ROKT", NOW)[0])
