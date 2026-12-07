@@ -842,6 +842,41 @@ def fetch_quote(http: Http, sym: str) -> dict | None:
 
 
 TICKER_ASK = re.compile(r"/?(?:WHY|CHECK|NEWS|WHAT)?[\s:]*\$?([A-Z]{1,5})\s*\??", re.I)
+# words in a question that are never the ticker
+ASK_WORDS = {"why", "check", "news", "what", "whats", "is", "are", "the", "on", "with", "about", "for", "of", "a",
+             "an", "happening", "going", "moving", "up", "down", "stock", "stocks", "share", "shares", "price",
+             "any", "there", "this", "that", "it", "its", "please", "pls", "can", "you", "me", "tell", "info",
+             "catalyst", "today", "now", "just", "and", "or", "to", "in", "at", "how", "who", "did", "does", "do",
+             "run", "running", "pump", "jump", "jumping", "spike", "spiking", "under", "over", "alert", "hi",
+             "hello", "hey", "ok", "okay", "thanks", "lookup", "look", "find", "get", "show", "give", "s",
+             "hows", "doing", "happened", "happen", "behind", "reason", "move", "moved", "rally"}
+NOT_TICKERS = {"I", "A", "US", "UK", "ET", "AM", "PM", "OK", "CEO", "CFO", "FDA", "SEC", "AI", "IPO", "ETF", "USD",
+               "NYSE", "OTC", "ATM", "EPS", "PR", "MOU", "WHY", "WHAT", "NEWS", "CHECK", "LOL", "TBH", "IMO"}
+
+
+def ask_tickers(text: str) -> list[str]:
+    """Ticker candidates in a free-form question, best first: $BFLR, then ALL-CAPS words, then any
+    other word that isn't part of the question ('whats happening with bflr' -> BFLR)."""
+    t = (text or "").strip()
+    out: list[str] = []
+
+    def add(w):
+        w = w.upper().strip(".,!?:;'\"()")
+        if 1 <= len(w) <= 5 and w.isalpha() and w not in out:
+            out.append(w)
+
+    for w in re.findall(r"\$([A-Za-z]{1,5})\b", t):
+        add(w)
+    words = re.findall(r"[A-Za-z$][A-Za-z.'$]*", t)
+    for w in words:
+        c = w.strip("$.'")
+        if c.isupper() and c.isalpha() and c not in NOT_TICKERS:
+            add(c)
+    for w in words:
+        c = w.strip("$.'").lower()
+        if c.isalpha() and c not in ASK_WORDS and c.upper() not in NOT_TICKERS:
+            add(c)
+    return out[:3]
 
 
 def fetch_night_prices(http: Http, symbols: list[str]) -> dict[str, float]:
@@ -2261,9 +2296,16 @@ class Scanner:
                         "You get: price + move (any session), its own news, SEC filings, pump signs, a verdict",
                         "list = today's confirmed-news list", clock_line(now)], [], 2)
                 else:
-                    m = TICKER_ASK.fullmatch(text)
-                    al = (self.why_report(m.group(1), now) if m else
-                          Alert("QUERY", "", "not understood", [f"'{text[:40]}': send a ticker, e.g. BFLR, or 'help'"], [], 2))
+                    al = None
+                    for cand in ask_tickers(text):        # first word that is a real, quoted stock
+                        rep_ = self.why_report(cand, now)
+                        if rep_.title != "not found":
+                            al = rep_
+                            break
+                    if al is None:
+                        al = Alert("QUERY", "", "no ticker found", [
+                            f"Got: '{text[:60]}'",
+                            "Send the ticker, e.g. BFLR (or: why BFLR · what's happening with BFLR)"], [], 2)
             except Exception:                              # one bad lookup must not stop the scan
                 log.exception("Command %r failed", text)
                 al = Alert("QUERY", "", "lookup failed", [f"Couldn't check '{text[:40]}' just now, try again"], [], 2)

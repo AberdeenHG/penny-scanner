@@ -1551,3 +1551,18 @@ class TestAskTheBot(unittest.TestCase):
             m = S.TICKER_ASK.fullmatch(text)
             self.assertTrue(m and m.group(1).upper() == "BFLR", text)
         self.assertIsNone(S.TICKER_ASK.fullmatch("what is going on with the market today"))
+
+    def test_free_form_questions(self):
+        cases = {"BFLR": "BFLR", "why BFLR": "BFLR", "$bflr?": "BFLR", "whats happening with bflr": "BFLR",
+                 "Why is BFLR moving?": "BFLR", "any news on bflr today": "BFLR", "/check BFLR": "BFLR",
+                 "under $1 check BFLR": "BFLR", "BFLR news?": "BFLR", "is ROKT running": "ROKT"}
+        for text, want in cases.items():
+            self.assertEqual(S.ask_tickers(text)[:1], [want], text)
+        self.assertEqual(S.ask_tickers("what is happening"), [])
+
+    def test_unknown_word_then_real_ticker(self):
+        with tempfile.TemporaryDirectory() as d:
+            sc, http, st = self.make(d, AskHttp(["hows rokt doing"]))
+            self.assertEqual(sc.poll_commands(NOW), 1)
+            sent = " ".join(str(b) for _, b, _, _ in http.sent if b)
+            self.assertIn("CHECK: ROKT", sent)
