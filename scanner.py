@@ -210,6 +210,15 @@ def is_trading_day(d: date) -> bool:
     return d.weekday() < 5 and d not in HOLIDAYS
 
 
+def trading_days_back(d: date, n: int) -> date:
+    """The trading day n sessions before d (Monday, n=2 → Thursday)."""
+    while n > 0:
+        d -= timedelta(days=1)
+        if is_trading_day(d):
+            n -= 1
+    return d
+
+
 def trade_day(ts: float) -> date:
     """The trading day a moment counts toward: from 21:00 ET it is the next calendar day (overnight)."""
     t = datetime.fromtimestamp(ts, NY)
@@ -613,8 +622,137 @@ def split_adjusted_prev(prev: float, last: float, splits: list[dict], today: str
 
 # Share sales a pump usually rides on: registrations and prospectuses (S-1/S-3/F-1/F-3/424B…) and 8-K item
 # 3.02 (unregistered sale). Checked in the company's own SEC filing history, not just the live feed.
-DILUTION_FORMS = ("S-1", "S-3", "F-1", "F-3", "424B")
-CONFIRM_SOURCES = ("SEC", "GlobeNewswire", "PR Newswire")   # the company's own filing or wire release
+DILUTION_FORMS = ("S-1", "S-3", "F-1", "F-3", "424B", "SUPPL", "F-10")
+# the company's own filing or wire release (Fintel headlines are summaries of the company's SEC filings)
+WIRES = ("GlobeNewswire", "PR Newswire", "Business Wire", "ACCESS Newswire", "ACCESSWIRE", "Accesswire", "Newsfile")
+CONFIRM_SOURCES = ("SEC", "SEC filing (Fintel)") + WIRES
+# a 6-K / 8-K whose exhibit is one of these is a share sale too (JEM, 3 Dec 2026: "Form of Securities Purchase Agreement")
+SALE_TEXT = re.compile(r"securities purchase agreement|placement agen|underwriting agreement|at[- ]the[- ]market|"
+                       r"equity distribution|sales agreement|registered direct|private placement|warrant inducement|"
+                       r"pricing of .{0,40}offering|public offering", re.I)
+FORM_WORDS = [("424B", "share sale prospectus"), ("SUPPL", "share sale prospectus"), ("S-1", "share registration"),
+              ("F-1", "share registration"), ("S-3", "shelf registration (lets it sell shares)"),
+              ("F-3", "shelf registration (lets it sell shares)"), ("F-10", "share registration"),
+              ("S-8", "employee share plan"), ("EFFECT", "registration effective (shares can now be sold)"),
+              ("SC 13D", "5%+ stake, activist"), ("SCHEDULE 13D", "5%+ stake, activist"),
+              ("SC 13G", "5%+ stake"), ("SCHEDULE 13G", "5%+ stake"), ("SC TO-T", "tender offer"),
+              ("425", "merger communication"), ("DEF 14A", "shareholder meeting"), ("PRE 14A", "shareholder meeting"),
+              ("25-NSE", "removal from an exchange"), ("10-Q", "quarterly report"), ("10-K", "annual report"),
+              ("20-F", "annual report"), ("144", "insider plans to sell"), ("4", "insider trade")]
+EX991 = re.compile(r"\b99\.1\s*[:\-–—]?\s*([A-Z][^|]{8,200}?)(?=\s+99\.2\b|\s+SIGNATURES?\b|\s+Exhibit\b|$)")
+PURPOSE = re.compile(r"(?:furnishing|filing) this (?:current )?report on Form 6-K\s+(?:to|in order to)\s+"
+                     r"(?:provide|furnish|report|announce)\s+([^.]{5,200})", re.I)
+EX991_FILE = re.compile(r"ex[-_]?99[-_.]?0?1\b|ex991|exh?_?99_?1\b|dex991|exhibit[-_]?99[-_.]?1", re.I)
+DATELINE = re.compile(r"\s(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+\d{1,2},\s+\d{4}"
+                      r"\s*(?:/|\(|--|–|—|-)")
+# the city before the date: 'SINGAPORE,' 'ALBANY, NY,' 'Vancouver, British Columbia,'
+CITY_TAIL = re.compile(r"(?:\s+[A-Z][A-Z.\-]+(?:\s[A-Z][A-Z.\-]+){0,2}|\s+[A-Z][a-z]+)"
+                       r"(?:,\s*[A-Z][A-Za-z.]+(?:\s[A-Z][A-Za-z.]+)?)*,?\s*$")
+
+
+def release_headline(text: str) -> str | None:
+    """A press-release exhibit's headline: the text before its dateline ('ALBANY, NY, Dec. 3, 2026 /PRNewswire/ --')."""
+    t = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", text[:200_000]))).strip()
+    t = re.sub(r"^EX-99\.?1\s+\d+\s+\S+\s+", "", t)
+    t = re.sub(r"^(?:PRESS RELEASE|NEWS RELEASE)(?: DATED [A-Za-z]+ \d{1,2}, \d{4})?\s*", "", t, flags=re.I)
+    t = re.sub(r"^Exhibit 99\.?1\s*", "", t, flags=re.I)
+    cut = re.search(r"\sExhibit 99\.?1\b", t)
+    if cut and cut.start() > 10:
+        t = t[:cut.start()]
+    m = DATELINE.search(t[:1500])
+    head = CITY_TAIL.sub("", t[:m.start()]) if m else t[:200]
+    head = head.strip(" -–—:,")
+    if len(head) < 12:
+        return None
+    if head.isupper():
+        head = head.capitalize()
+    return head[:160]
+
+
+def form_words(form: str, items: str = "") -> str:
+    f = (form or "").upper()
+    if f.startswith("8-K"):
+        labels = [SEC_ITEMS[i][2] for i in (items or "").split(",") if i.strip() in SEC_ITEMS]
+        return ", ".join(dict.fromkeys(labels)) or "company report"
+    if f.startswith("6-K"):
+        return "company report"
+    return next((w for k, w in FORM_WORDS if f == k or f.startswith(k + "/") or (len(k) > 2 and f.startswith(k))), f)
+
+
+def fetch_filing_title(http: Http, cik: str, acc: str, doc: str, ua: str) -> str | None:
+    """What a 6-K / 8-K is about: the headline of its press-release exhibit (99.1), else the exhibit's
+    description or the 'to provide …' sentence in the filing itself."""
+    if not (acc and doc):
+        return None
+    base = f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/{acc.replace('-', '')}/"
+    hdr = {"User-Agent": ua or "PennyScanner/1.0"}
+    idx = http.get_json(base + "index.json", headers=hdr, source="sec", timeout=20)
+    names = [x.get("name", "") for x in (((idx or {}).get("directory") or {}).get("item") or [])]
+    ex = next((n for n in names if EX991_FILE.search(n) and n.lower().endswith((".htm", ".html", ".txt"))), None)
+    if ex:
+        head = release_headline(http.get_text(base + ex, headers=hdr, source="sec", timeout=20) or "")
+        if head:
+            return head
+    t = http.get_text(base + doc, headers=hdr, source="sec", timeout=20)
+    if not t:
+        return None
+    txt = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", t[:400_000])))
+    m = EX991.search(txt)
+    title = m.group(1).strip() if m else None
+    if not title or re.fullmatch(r"(Press release|News release)( dated [A-Za-z]+ \d{1,2}, \d{4})?\.?", title, re.I):
+        m2 = PURPOSE.search(txt)
+        title = m2.group(1).strip() if m2 else title
+    return re.sub(r"\s+\d+$", "", title)[:160] if title else None
+
+
+NAME_FILLER = {"the", "inc", "corp", "corporation", "holdings", "holding", "group", "limited", "ltd", "co", "company",
+               "plc", "class", "common", "stock", "ordinary", "shares", "technologies", "technology", "international"}
+
+
+def about_company(title: str, sym: str, name: str) -> bool:
+    """Does a headline name the stock (ticker or the first real word of the company name)? Yahoo's ticker
+    feed also carries general market stories ('Is Invesco QQQ a Buy?' under NTH, 7 Dec 2026)."""
+    if re.search(rf"\b{re.escape(sym)}\b", title):
+        return True
+    words = [w for w in re.findall(r"[A-Za-z0-9&'.-]+", name or "") if w.lower().strip(".,") not in NAME_FILLER]
+    key = words[0].strip(".,'") if words else ""
+    if len(key) >= 3 and re.search(rf"\b{re.escape(key)}\b", title, re.I):
+        return True
+    # a renamed company still opens its own headline with a close name (Ohmyhome -> Ohmyswift, OMH, 4 Dec 2026)
+    first = re.findall(r"[A-Za-z0-9]+", title)[:1]
+    return len(key) >= 5 and bool(first) and first[0][:4].lower() == key[:4].lower()
+
+
+def fetch_headlines(http: Http, sym: str, name: str = "") -> list[dict]:
+    """The stock's own recent headlines: Yahoo's ticker feed (exact time) + Nasdaq's news by symbol
+    (date only, with the publisher, so a company's own wire release can be told from coverage).
+    Only headlines that name the company or ticker are kept."""
+    out = []
+    txt = http.get_text("https://feeds.finance.yahoo.com/rss/2.0/headline",
+                        params={"s": sym, "region": "US", "lang": "en-US"}, headers={"User-Agent": BROWSER_UA}, source="news")
+    for it in parse_rss(txt or ""):
+        out.append({"title": it["title"], "src": "Yahoo News", "ts": it["ts"], "url": it["url"], "exact": True})
+    # no "fallback": with it Nasdaq fills an empty list with general market stories
+    data = http.get_json("https://api.nasdaq.com/api/news/topic/articlebysymbol",
+                         params={"q": f"{sym}|stocks", "offset": "0", "limit": "8"},
+                         headers=NASDAQ_HEADERS, source="nasdaq", timeout=15)
+    for r in (((data or {}).get("data") or {}).get("rows") or []):
+        try:
+            ts = datetime.strptime(str(r.get("created", "")).strip(), "%b %d, %Y").replace(tzinfo=NY).timestamp()
+        except ValueError:
+            continue
+        pub = str(r.get("publisher") or "Nasdaq").strip()
+        src = pub if pub in WIRES else "SEC filing (Fintel)" if pub == "Fintel" else pub
+        url = r.get("url") or ""
+        out.append({"title": html.unescape(str(r.get("title") or "")).strip(), "src": src, "ts": ts,
+                    "url": ("https://www.nasdaq.com" + url) if url.startswith("/") else url, "exact": False})
+    seen, uniq = set(), []
+    for h in sorted(out, key=lambda h: -h["ts"]):
+        k = re.sub(r"\W+", "", h["title"].lower())[:60]
+        if h["title"] and k not in seen and (not name or about_company(h["title"], sym, name)):
+            seen.add(k)
+            uniq.append(h)
+    return uniq
 
 
 def fetch_recent_filings(http: Http, cik: str, ua: str) -> list[dict] | None:
@@ -629,7 +767,9 @@ def fetch_recent_filings(http: Http, cik: str, ua: str) -> list[dict] | None:
     def col(k):
         v = rec.get(k) or []
         return v if len(v) >= n else [""] * n
-    return [{"form": f, "date": d, "items": i} for f, d, i in zip(rec["form"], col("filingDate"), col("items"))]
+    return [{"form": f, "date": d, "items": i, "acc": a, "doc": doc}
+            for f, d, i, a, doc in zip(rec["form"], col("filingDate"), col("items"), col("accessionNumber"),
+                                       col("primaryDocument"))]
 
 
 def pump_flags(filings: list[dict] | None, splits: list[dict], today: date) -> list[str] | None:
@@ -646,7 +786,8 @@ def pump_flags(filings: list[dict] | None, splits: list[dict], today: date) -> l
         if age > 30:
             continue
         form = (f["form"] or "").upper()
-        if form.startswith(DILUTION_FORMS) or (form.startswith("8-K") and "3.02" in (f["items"] or "")):
+        if (form.startswith(DILUTION_FORMS) or (form.startswith("8-K") and "3.02" in (f["items"] or ""))
+                or SALE_TEXT.search(f.get("title") or "")):
             flags.append(f"share sale filed {f['date']} ({f['form']})")
             break
     for sp in splits or []:
@@ -1484,6 +1625,7 @@ class State:
         self.d["scorecard"] = {d: b for d, b in self.d.get("scorecard", {}).items() if d >= cutoff}
         self.d["confirmed"] = {d: b for d, b in self.d.get("confirmed", {}).items() if d >= cutoff}
         self.d["filings"] = {s: f for s, f in self.d.get("filings", {}).items() if f.get("d", "") >= cutoff}
+        self.d["explain"] = {s: e for s, e in self.d.get("explain", {}).items() if now - e["t"] < 3600}
 
     def watch(self, kind: str, sym: str, price: float | None, now: float) -> None:
         """Put a PARABOLIC / BLACK SWAN stock on the exit watchlist (a new alert restarts the watch)."""
@@ -1824,23 +1966,135 @@ class Scanner:
         good = [c for c in cats if c["kind"] == "bullish" and c["w"] >= 3 and c["src"] in CONFIRM_SOURCES]
         if not good:
             return None, "no company filing / press release with real news"
-        cik = next((k for k, v in self.cik_map.items() if v == sym), None)
-        if not cik:
+        if not self.cik_for(sym):
             return None, "not in SEC's company list, so its filings can't be checked"
         td = trade_day(now)
-        cache = self.state.d.setdefault("filings", {})
-        hit = cache.get(sym)
-        if not hit or hit.get("d") != td.isoformat():
-            fl = fetch_recent_filings(self.http, cik, self.cfg.sec_ua)
-            hit = {"d": td.isoformat(), "f": fl[:60] if fl is not None else None}
-            if fl is not None:
-                cache[sym] = hit
-        flags = pump_flags(hit["f"], self.daily_stats(sym, now).get("splits") or [], td)
+        flags = pump_flags(self.filings_for(sym, now), self.daily_stats(sym, now).get("splits") or [], td)
         if flags is None:
             return None, "SEC filing history unavailable"
         if flags:
             return None, "pump risk: " + "; ".join(flags)
         return max(good, key=lambda c: (c["w"], c["ts"])), "ok"
+
+    def cik_for(self, sym: str) -> str | None:
+        return next((k for k, v in self.cik_map.items() if v == sym), None)
+
+    def filings_for(self, sym: str, now: float) -> list[dict] | None:
+        """The company's SEC filings (newest first, cached for the trading day); 6-K / 8-K from the last
+        3 days carry a 'title' saying what they are about."""
+        cik = self.cik_for(sym)
+        if not cik:
+            return None
+        td = trade_day(now)
+        cache = self.state.d.setdefault("filings", {})
+        hit = cache.get(sym)
+        if not hit or hit.get("d") != td.isoformat() or now - hit.get("t", 0) > 3600:
+            fl = fetch_recent_filings(self.http, cik, self.cfg.sec_ua)
+            if fl is None:
+                return hit["f"] if hit else None
+            old = {f.get("acc"): f.get("title") for f in (hit or {}).get("f") or [] if f.get("title")}
+            hit = {"d": td.isoformat(), "t": now, "f": fl[:60]}
+            cache[sym] = hit
+            for f in hit["f"]:
+                if f.get("acc") in old:
+                    f["title"] = old[f["acc"]]
+        since = trading_days_back(td, 2)
+        for f in hit["f"][:12]:
+            try:
+                fd = date.fromisoformat(f["date"])
+            except ValueError:
+                continue
+            if fd >= since and f["form"].upper().startswith(("6-K", "8-K")) and "title" not in f:
+                f["title"] = fetch_filing_title(self.http, cik, f.get("acc", ""), f.get("doc", ""), self.cfg.sec_ua)
+        return hit["f"]
+
+    def explain(self, sym: str, now: float) -> dict:
+        """What is behind a move: the stock's own headlines and SEC filings from the last 3 days, and any
+        pump-and-dump signs. {"summary": one line for the decision, "lines": [news, filings, pump signs]}.
+        Wire releases and filing summaries found here are stored as catalysts, so the confirmed list sees them."""
+        cache = self.state.d.setdefault("explain", {})
+        hit = cache.get(sym)
+        if hit and 0 <= now - hit["t"] < 15 * 60:
+            return hit
+        td = trade_day(now)
+        since = trading_days_back(td, 2)        # the last two sessions + today (Monday: from Thursday)
+        since_ts = datetime.combine(since, dtime(0, 0), NY).timestamp()
+        heads = [h for h in fetch_headlines(self.http, sym, self.universe.get(sym, {}).get("name", ""))
+                 if since_ts <= h["ts"] <= now]
+        best_good = best_bad = None
+        for h in heads:
+            kind, w, label = classify_headline(h["title"])
+            h["kind"], h["w"] = kind, w
+            c = Catalyst(sym, h["src"], kind, w, h["title"][:200], label, h["url"], h["ts"],
+                         f"head:{sym}:{re.sub(r'\W+', '', h['title'].lower())[:60]}")
+            if not self.state.seen(c.key):
+                self.state.mark_seen(c.key, now)
+                self.state.add_catalyst(c)
+            if kind == "bullish" and w >= 3 and not best_good:
+                best_good = h
+            if kind in ("bearish", "blackswan") and w >= 2 and not best_bad:
+                best_bad = h
+        fl = self.filings_for(sym, now)
+        recent = []
+        for f in fl or []:
+            try:
+                fd = date.fromisoformat(f["date"])
+            except ValueError:
+                continue
+            if fd < since:
+                break
+            if f["form"] in ("4", "4/A"):
+                continue
+            recent.append(f)
+        flags = pump_flags(fl, self.daily_stats(sym, now).get("splits") or [], td)
+
+        def when(h):
+            t = datetime.fromtimestamp(h["ts"], UK)
+            return f"{t:%a %d %b %H:%M} UK" if h["exact"] else f"{t:%a %d %b}"
+
+        def fdesc(f):
+            d = date.fromisoformat(f["date"])
+            return f"{f['form']} {d:%d %b}: {f.get('title') or form_words(f['form'], f.get('items'))}"
+
+        news = [f"{h['title'][:100]} ({h['src']}, {when(h)})" for h in heads[:2]]
+        span = f"since {since:%a %d %b}"
+        lines = [f"📰 News {span}: " + (" · ".join(news) if news else "none"),
+                 f"📄 SEC filings {span}: " + (" · ".join(fdesc(f) for f in recent[:3]) if recent
+                                               else "none" if fl is not None
+                                               else "SEC unavailable" if not self.cik_map else "not checked (no SEC record)")]
+        if flags is None:
+            lines.append("Pump signs: SEC history unavailable")
+        elif flags:
+            lines.append("⚠️ Pump signs: " + "; ".join(flags))
+        else:
+            lines.append("✅ Pump signs: none (no share sale in 30 days, no reverse split in 60)")
+        if best_bad:
+            summary = f"BAD NEWS: {best_bad['title'][:80]} ({when(best_bad)})"
+        elif best_good:
+            summary = f"{best_good['title'][:80]} ({best_good['src']}, {when(best_good)})"
+        elif heads:
+            summary = f"{heads[0]['title'][:80]} ({when(heads[0])})"
+        elif recent:
+            summary = fdesc(recent[0])[:100]
+        else:
+            summary = f"none found in news or SEC filings since {since:%a %d %b}"
+        if flags:
+            summary += f" · ⚠️ {flags[0]}"
+        hit = {"t": now, "summary": summary, "lines": lines}
+        cache[sym] = hit
+        return hit
+
+    def attach_explain(self, al: Alert, now: float) -> None:
+        """Put 'what is behind it' into an upside alert and name the catalyst in its decision line."""
+        ex = self.explain(al.symbol, now)
+        al.lines = [ln for ln in al.lines if not ln.startswith("No catalyst found")]
+        at = len(al.lines) - 1 if al.lines and " UK / " in al.lines[-1] else len(al.lines)
+        al.lines[at:at] = ex["lines"]
+        if len(al.decision) >= 2 and not al.decision[1].startswith("Catalyst: none"):
+            return
+        if len(al.decision) >= 2:
+            rest = al.decision[1].split(" · Up-trend left", 1)
+            al.decision[1] = f"Catalyst: {ex['summary']}" + (" · Up-trend left" + rest[1] if len(rest) > 1 else "")
 
     def confirmed_news(self, session: str, now: float) -> list[Alert]:
         """📰 one alert per stock per trading day when a mover's catalyst is confirmed; the stock joins
@@ -1853,6 +2107,8 @@ class Scanner:
             if sym in book:
                 book[sym].update({"last": px, "gain": gain})
                 continue
+            if self.cik_for(sym):
+                self.explain(sym, now)           # pulls the stock's own headlines + filings in first
             cat, why = self.confirmed_catalyst(sym, now)
             if not cat:
                 log.info("%s %s: not on the confirmed-news list (%s)", sym, pct(gain), why)
@@ -1954,8 +2210,7 @@ class Scanner:
             lines = [f"Overnight (Nasdaq / NYSE Arca 23/5) · {u.get('exchange', '')} · {u.get('name', '')}",
                      f"Price {fp(px)} ({pct(gain)} vs the {fp(close)} close) · tonight's high {fp(hi)}",
                      f"Tonight's volume {human(tr['volume'])} shares · ${human(dv)} · last trade {last_t:%H:%M} ET",
-                     (f"Catalyst: {cat['title']} ({cat['src']}, {age_str(now - cat['ts'])})" if cat
-                      else "No catalyst found — momentum / possible pump, size carefully"),
+                     "No catalyst found — momentum / possible pump, size carefully",
                      "Overnight: thin liquidity, use limit orders only",
                      clock_line(now)]
             if self.split_note.get(sym):
@@ -2151,8 +2406,18 @@ class Scanner:
         alerts = [a for a in alerts if not (a.kind == "RUNNER" and a.symbol in para and a.symbol not in planned)]
 
         # 5b) the three quick-decision lines at the top of each alert
+        upside = [a for a in alerts if a.symbol and a.kind in ("PARABOLIC", "BLACKSWAN", "OVERNIGHT", "RUNNER",
+                                                                "ENTRY", "BUY")]
+        for a in upside:
+            try:
+                self.explain(a.symbol, now)     # first, so the decision below sees the stock's own news
+            except Exception:                   # explaining must never stop an alert
+                log.exception("%s: could not look up news / filings", a.symbol)
         for a in alerts:
             self.decide(a, session, now)
+        for a in upside:
+            if a.symbol in self.state.d.get("explain", {}):
+                self.attach_explain(a, now)
 
         # 5c) the separate list: movers whose catalyst is real and confirmed (not a pump)
         alerts += self.confirmed_news(session, now)

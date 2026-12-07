@@ -1357,7 +1357,9 @@ class FilingsHttp(FakeHttp):
                 return None
             f = [("8-K", "2026-11-09", "1.01,9.01")] + self.forms + [("10-Q", "2026-08-12", "")]
             return {"filings": {"recent": {"form": [x[0] for x in f], "filingDate": [x[1] for x in f],
-                                           "items": [x[2] for x in f]}}}
+                                           "items": [x[2] for x in f],
+                                           "accessionNumber": [f"0001111111-26-00000{i}" for i in range(len(f))],
+                                           "primaryDocument": ["doc.htm"] * len(f)}}}
         return super().get_json(url, params, headers, source, timeout)
 
 
@@ -1426,3 +1428,60 @@ class TestConfirmedNews(unittest.TestCase):
             self.assertIsNone(sc.confirmed_catalyst("ROKT", NOW)[0])
             cats["ROKT"][0].update(src="SEC")
             self.assertIsNotNone(sc.confirmed_catalyst("ROKT", NOW)[0])
+
+
+class ExplainHttp(FilingsHttp):
+    """Adds the stock's own headline feeds and a 6-K press-release exhibit."""
+
+    def get_json(self, url, params=None, headers=None, source="web", timeout=20):
+        if "articlebysymbol" in url:
+            return {"data": {"rows": [
+                {"created": "Nov 9, 2026", "publisher": "GlobeNewswire", "url": "/press/x",
+                 "title": "Rocket Bio Announces FDA Approval of RB-101 for Rare Disease"},
+                {"created": "Nov 8, 2026", "publisher": "The Motley Fool", "url": "/y",
+                 "title": "Is Invesco QQQ a Buy After the Tech Sell-Off?"}]}}
+        if url.endswith("/index.json"):
+            return {"directory": {"item": [{"name": "rokt-8k.htm"}, {"name": "ex99-1.htm"}]}}
+        return super().get_json(url, params, headers, source, timeout)
+
+    def get_text(self, url, params=None, headers=None, source="web", timeout=20):
+        if url.endswith("/ex99-1.htm"):
+            return ("<html><b>Exhibit 99.1</b><p>Rocket Bio Signs $40 Million Supply Contract with Major Hospital "
+                    "Network</p><p>BOSTON, Nov. 09, 2026 (GLOBE NEWSWIRE) -- Rocket Bio today...</p></html>")
+        if "feeds.finance.yahoo.com" in url:
+            return NEWS_RSS
+        return super().get_text(url, params, headers, source, timeout)
+
+
+class TestWhatIsBehindIt(unittest.TestCase):
+    """Every upside alert says what the catalyst is: the stock's own news, its SEC filings, pump signs."""
+
+    def test_alert_names_the_catalyst(self):
+        with tempfile.TemporaryDirectory() as d:
+            sc, http, st = make_scanner(ExplainHttp(), d)
+            sc.cfg.upside_only, sc.cfg.exit_alerts = True, False
+            sc.load_universe()
+            alerts = sc.cycle()
+            main = next(a for a in alerts if a.symbol == "ROKT" and a.kind in ("PARABOLIC", "BLACKSWAN"))
+            text = " | ".join(main.lines)
+            self.assertIn("📰 News since Thu 05 Nov: Rocket Bio Announces FDA Approval", text)
+            self.assertNotIn("Invesco", text)                                        # not about this company
+            self.assertIn("8-K 09 Nov: Rocket Bio Signs $40 Million Supply Contract", text)
+            self.assertIn("✅ Pump signs: none", text)
+            self.assertIn("FDA", main.decision[1])
+
+    def test_release_headline_and_company_filter(self):
+        self.assertEqual(S.release_headline("EX-99.1 2 x.htm PRESS RELEASE DATED DECEMBER 4, 2026 Exhibit 99.1 "
+                                            "Ohmyswift Limited Completes Name Change "
+                                            "SINGAPORE, Dec. 04, 2026 (GLOBE NEWSWIRE) -- text"),
+                         "Ohmyswift Limited Completes Name Change")
+        self.assertEqual(S.release_headline("PROXY STATEMENT AND NOTICE OF EXTRAORDINARY MEETING Exhibit 99.1 Top Wealth"),
+                         "Proxy statement and notice of extraordinary meeting")
+        self.assertTrue(S.about_company("707 Cayman Holdings (Nasdaq: JEM) and Lingcrest sign MOU", "JEM", "707 Cayman Holdings Limited"))
+        self.assertFalse(S.about_company("Is Invesco QQQ a Buy?", "NTH", "Nth Cycle Holdings Inc."))
+        self.assertTrue(S.about_company("Nth Cycle wins DOE grant", "NTH", "Nth Cycle Holdings Inc."))
+        self.assertTrue(S.about_company("Ohmyswift Limited Completes Name Change", "OMH", "Ohmyhome Limited Class A"))
+        self.assertFalse(S.about_company("Ohio stocks rally", "OMH", "Ohmyhome Limited Class A"))
+        self.assertEqual(S.form_words("8-K", "1.01,9.01"), "Material agreement")
+        self.assertEqual(S.form_words("424B5"), "share sale prospectus")
+        self.assertEqual(S.trading_days_back(S.date(2026, 12, 7), 2), S.date(2026, 12, 3))
