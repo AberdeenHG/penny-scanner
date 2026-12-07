@@ -1248,3 +1248,96 @@ class TestExpectedLeft(unittest.TestCase):
             self.assertIn("typical +6", text)
             self.assertIn("Target 1 (+30", text)
             self.assertIn("Late entry", text)                                       # +6% left < 15% stop
+
+
+class NightHttp(FakeHttp):
+    """Nasdaq overnight quotes (23/5): watchlist prices + per-stock last trade with tonight's volume."""
+
+    def __init__(self, quotes):
+        super().__init__()
+        self.quotes = quotes   # sym -> (price, shares tonight, last trade "Dec 7, 2026 1:20 AM ET")
+        self.watch_calls = 0
+
+    def get_json(self, url, params=None, headers=None, source="web", timeout=20):
+        if "/api/quote/watchlist" in url:
+            self.watch_calls += 1
+            syms = [x.split("=", 1)[1].split("%7c")[0].upper() for x in url.split("?", 1)[1].split("&")]
+            assert len(syms) <= 20
+            return {"data": [{"symbol": s, "lastSalePrice": f"${self.quotes[s][0]}", "volume": "9,999,999"}
+                             for s in syms if s in self.quotes]}
+        if "/api/quote/" in url and url.endswith("/info"):
+            sym = url.split("/api/quote/", 1)[1].split("/", 1)[0]
+            if sym in self.quotes:
+                p, v, ts = self.quotes[sym]
+                return {"data": {"primaryData": {"lastSalePrice": f"${p}", "volume": f"{v:,.6f}",
+                                                 "lastTradeTimestamp": ts, "bidPrice": "N/A", "askPrice": "N/A"}}}
+        return super().get_json(url, params, headers, source, timeout)
+
+
+class TestOvernight(unittest.TestCase):
+    """Nasdaq / NYSE Arca 23/5 trading from Sunday 6 Dec 2026: overnight 21:00–04:00 ET, pause 20:00–21:00."""
+
+    def test_overnight_sessions(self):
+        self.assertIsNone(S.session_at(et(2026, 12, 6, 20, 59)))                  # Sunday, before the open
+        self.assertEqual(S.session_at(et(2026, 12, 6, 21, 0)), "overnight")       # first night
+        self.assertEqual(S.session_at(et(2026, 12, 7, 3, 59)), "overnight")
+        self.assertEqual(S.session_at(et(2026, 12, 7, 4, 0)), "premarket")
+        self.assertIsNone(S.session_at(et(2026, 12, 7, 20, 30)))                  # maintenance pause
+        self.assertEqual(S.session_at(et(2026, 12, 7, 21, 0)), "overnight")
+        self.assertIsNone(S.session_at(et(2026, 12, 11, 21, 0)))                  # Friday night: weekend
+        self.assertIsNone(S.session_at(et(2026, 12, 12, 2, 0)))                   # Saturday early hours
+        self.assertIsNone(S.session_at(et(2026, 12, 24, 21, 0)))                  # Christmas Eve night
+        self.assertIsNone(S.session_at(et(2026, 11, 9, 3, 59)))                   # before 23/5 started
+        self.assertEqual(S.trade_day(et(2026, 12, 6, 22, 0)).isoformat(), "2026-12-07")
+
+    def test_waits_through_the_pause(self):
+        self.assertEqual(S.next_session_start(et(2026, 12, 7, 20, 10)), et(2026, 12, 7, 21, 0))
+        self.assertIsNone(S.next_session_start(et(2026, 12, 11, 20, 10)))        # Friday: no night session
+
+    def test_uk_times_follow_both_clock_changes(self):
+        winter = S.session_times_uk(S.date(2026, 12, 7))[0]
+        self.assertIn("Overnight 02:00–09:00", winter)
+        self.assertIn("Premarket 09:00–14:30", winter)
+        self.assertIn("Regular 14:30–21:00", winter)
+        self.assertIn("After-hours 21:00–01:00", winter)
+        gap = S.session_times_uk(S.date(2027, 3, 15))[0]                          # US on summer time, UK not yet
+        self.assertIn("Overnight 01:00–08:00", gap)
+        self.assertIn("Regular 13:30–20:00", gap)
+        summer = S.session_times_uk(S.date(2027, 7, 13))[0]
+        self.assertIn("Overnight 02:00–09:00", summer)
+        self.assertIn("closed", S.session_times_uk(S.date(2026, 12, 25))[0])
+
+    def make(self, d, quotes, clock):
+        sc, http, st = make_scanner(NightHttp(quotes), d, clock=clock)
+        sc.cfg.upside_only = True
+        sc.load_universe()
+        return sc, http, st
+
+    def test_overnight_mover_is_watch_only(self):
+        tonight = "Dec 7, 2026 1:20 AM ET"
+        quotes = {"ROKT": ("0.55", 120_000.5, tonight),             # +37.5% vs the $0.40 close, $66K traded
+                  "FLAT": ("0.56", 50_000, tonight),                # +2%: nothing
+                  "DOWN": ("1.10", 80_000, "Dec 4, 2026 7:59 PM ET")}  # quote from Friday: stale, not tonight
+        with tempfile.TemporaryDirectory() as d:
+            sc, http, st = self.make(d, quotes, et(2026, 12, 7, 1, 30))
+            alerts = sc.cycle()
+            self.assertEqual([(a.kind, a.symbol) for a in alerts], [("OVERNIGHT", "ROKT")])
+            a = alerts[0]
+            self.assertEqual(a.call, "WATCH")
+            self.assertTrue(a.decision[0].startswith("👀 WATCH: ROKT at $0.5500"))
+            self.assertIn("09:00 UK (04:00 ET)", a.decision[2])
+            self.assertIn("+38% vs the $0.4000 close", " ".join(a.lines))
+            self.assertNotIn("ROKT", st.d.get("trades", {}))                     # no buy plan overnight
+            self.assertGreaterEqual(http.watch_calls, 1)
+            self.assertTrue(any("OVERNIGHT MOVER" in str(b) for _, b, _, _ in http.sent))
+            self.assertEqual(sc.cycle(), [])                                      # not repeated
+
+    def test_thin_overnight_trade_is_ignored(self):
+        quotes = {"ROKT": ("0.55", 10, "Dec 7, 2026 1:20 AM ET")}             # 10 shares = $5.50
+        with tempfile.TemporaryDirectory() as d:
+            sc, http, st = self.make(d, quotes, et(2026, 12, 7, 1, 30))
+            self.assertEqual(sc.cycle(), [])
+
+    def test_nasdaq_time_parsed(self):
+        self.assertEqual(S.parse_nasdaq_time("Dec 6, 2026 9:14 PM ET"), et(2026, 12, 6, 21, 14))
+        self.assertIsNone(S.parse_nasdaq_time("N/A"))

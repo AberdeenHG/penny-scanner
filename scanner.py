@@ -13,10 +13,12 @@ Catches:
                  or a statistically extreme move (default ≥4σ vs 60-day volatility)
   ⛔ HALT        trading halts (news pending, volatility pause, regulatory)
   📉 CRASH       sudden collapse on volume
+  🌙 OVERNIGHT   +20% in the overnight session on real trades (WATCH only, premarket re-checks)
   🚪 EXIT        a stock flagged PARABOLIC / BLACK SWAN (last 5 days) is now in a confirmed
                  downtrend with no recovery sign — consider selling / exiting
 
-Sessions: premarket (4:00–9:30 ET), regular (9:30–16:00 ET), after-hours (16:00–20:00 ET).
+Sessions: premarket (4:00–9:30 ET), regular (9:30–16:00 ET), after-hours (16:00–20:00 ET),
+overnight (21:00–04:00 ET, Nasdaq / NYSE Arca 23/5 from 6 Dec 2026: Nasdaq quotes, 🌙 WATCH only).
 
 Data (all free, no API keys):
   Nasdaq screener (universe), Yahoo Finance (intraday + extended-hours bars),
@@ -192,17 +194,37 @@ HOLIDAYS = {
     date(2027, 6, 18), date(2027, 7, 5), date(2027, 9, 6), date(2027, 11, 25), date(2027, 12, 24),
 }
 EARLY_CLOSE = {date(2026, 11, 27), date(2026, 12, 24), date(2027, 11, 26)}
-SESSION_LABEL = {"premarket": "Premarket", "regular": "Regular hours", "afterhours": "After-hours"}
+SESSION_LABEL = {"overnight": "Overnight", "premarket": "Premarket", "regular": "Regular hours",
+                 "afterhours": "After-hours"}
+# 23/5 trading: from Sunday 6 Dec 2026, Nasdaq and NYSE Arca trade overnight, 21:00–04:00 ET, with a
+# maintenance pause 20:00–21:00 ET. A night session belongs to the NEXT trading day (Sunday night =
+# Monday), so there is none on Friday night or on the night before a holiday. Yahoo has no overnight
+# bars; the scanner reads Nasdaq's own quotes then.
+OVERNIGHT_FIRST_DAY = date(2026, 12, 7)
+OVERNIGHT_START, OVERNIGHT_END = dtime(21, 0), dtime(4, 0)
+
+
+def is_trading_day(d: date) -> bool:
+    return d.weekday() < 5 and d not in HOLIDAYS
+
+
+def trade_day(ts: float) -> date:
+    """The trading day a moment counts toward: from 21:00 ET it is the next calendar day (overnight)."""
+    t = datetime.fromtimestamp(ts, NY)
+    return t.date() + timedelta(days=1) if t.time() >= OVERNIGHT_START else t.date()
 
 
 def session_at(ts: float) -> str | None:
     t = datetime.fromtimestamp(ts, NY)
     d = t.date()
-    if t.weekday() >= 5 or d in HOLIDAYS:
+    now = t.time()
+    if now >= OVERNIGHT_START or now < OVERNIGHT_END:
+        td = trade_day(ts)
+        return "overnight" if td >= OVERNIGHT_FIRST_DAY and is_trading_day(td) else None
+    if not is_trading_day(d):
         return None
     close = dtime(13, 0) if d in EARLY_CLOSE else dtime(16, 0)
     post_end = dtime(17, 0) if d in EARLY_CLOSE else dtime(20, 0)
-    now = t.time()
     if dtime(4, 0) <= now < dtime(9, 30):
         return "premarket"
     if dtime(9, 30) <= now < close:
@@ -210,6 +232,30 @@ def session_at(ts: float) -> str | None:
     if close <= now < post_end:
         return "afterhours"
     return None
+
+
+def next_session_start(ts: float, within: float = 75 * 60) -> float | None:
+    """When trading resumes, if within `within` seconds (e.g. the 20:00–21:00 ET overnight pause)."""
+    base = int(ts // 60) * 60
+    for k in range(1, int(within // 60) + 1):
+        if session_at(base + k * 60):
+            return float(base + k * 60)
+    return None
+
+
+def session_times_uk(d: date) -> list[str]:
+    """One trading day's sessions in UK time (the UK and US change clocks on different weekends)."""
+    if not is_trading_day(d):
+        return [f"{d:%a %d %b}: US market closed"]
+    def uk(day: date, h: int, m: int = 0) -> str:
+        return f"{datetime.combine(day, dtime(h, m), NY).astimezone(UK):%H:%M}"
+    close, post = (13, 17) if d in EARLY_CLOSE else (16, 20)
+    out = []
+    if d >= OVERNIGHT_FIRST_DAY:
+        out.append(f"Overnight {uk(d - timedelta(days=1), 21)}–{uk(d, 4)}")
+    out += [f"Premarket {uk(d, 4)}–{uk(d, 9, 30)}", f"Regular {uk(d, 9, 30)}–{uk(d, close)}",
+            f"After-hours {uk(d, close)}–{uk(d, post)}"]
+    return [f"{d:%a %d %b} (UK time): " + " · ".join(out)]
 
 
 # ─────────────────────────────── helpers ───────────────────────────────
@@ -561,6 +607,49 @@ def split_adjusted_prev(prev: float, last: float, splits: list[dict], today: str
         if (r >= 2.5 or r <= 0.4) and abs(math.log(last / nasdaq_prev)) < abs(move):
             return nasdaq_prev, "Yahoo and Nasdaq previous close disagree (likely a split) — using Nasdaq's"
     return None
+
+
+def fetch_night_prices(http: Http, symbols: list[str]) -> dict[str, float]:
+    """Overnight (23/5) last prices from Nasdaq's watchlist quote, 20 symbols a call (its limit).
+    Yahoo has no overnight bars. The watchlist's volume / previous close fields are the last full day's,
+    so only the price is used here; fetch_night_trade confirms a move with tonight's own volume."""
+    chunks = [symbols[i:i + 20] for i in range(0, len(symbols), 20)]
+
+    def one(chunk):
+        q = "&".join(f"symbol={s.lower()}%7cstocks" for s in chunk)
+        data = http.get_json("https://api.nasdaq.com/api/quote/watchlist?" + q,
+                             headers=NASDAQ_HEADERS, source="nasdaq", timeout=20)
+        rows = (data or {}).get("data") if isinstance(data, dict) else None
+        return rows if isinstance(rows, list) else []
+
+    out: dict[str, float] = {}
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        for rows in pool.map(one, chunks):
+            for r in rows:
+                sym, px = (r.get("symbol") or "").upper(), to_float(r.get("lastSalePrice"))
+                if sym and px and px > 0:
+                    out[sym] = px
+    return out
+
+
+def parse_nasdaq_time(text: str | None) -> float | None:
+    """'Dec 6, 2026 9:14 PM ET' → epoch seconds."""
+    try:
+        return datetime.strptime(str(text).replace(" ET", "").strip(), "%b %d, %Y %I:%M %p").replace(tzinfo=NY).timestamp()
+    except ValueError:
+        return None
+
+
+def fetch_night_trade(http: Http, sym: str) -> dict | None:
+    """Tonight's last trade for one stock: {price, volume (shares since 21:00 ET), ts, bid, ask}."""
+    data = http.get_json(f"https://api.nasdaq.com/api/quote/{sym}/info",
+                         params={"assetclass": "stocks"}, headers=NASDAQ_HEADERS, source="nasdaq", timeout=10)
+    pd = ((data or {}).get("data") or {}).get("primaryData") or {}
+    px = to_float(pd.get("lastSalePrice"))
+    if not px:
+        return None
+    return {"price": px, "volume": to_float(pd.get("volume")) or 0.0, "ts": parse_nasdaq_time(pd.get("lastTradeTimestamp")),
+            "bid": to_float(pd.get("bidPrice")), "ask": to_float(pd.get("askPrice"))}
 
 
 def fetch_bid_ask(http: Http, sym: str) -> tuple[float, float] | None:
@@ -1375,7 +1464,7 @@ class State:
             return True
         if now - a["t"] >= cooldown_min * 60:
             return True
-        return bool(kind == "PARABOLIC" and price and a.get("price") and price >= a["price"] * (1 + realert_gain))
+        return bool(kind in ("PARABOLIC", "OVERNIGHT") and price and a.get("price") and price >= a["price"] * (1 + realert_gain))
 
     def record_alert(self, kind: str, sym: str, price: float | None, now: float) -> None:
         self.d["alerts"][f"{kind}:{sym}"] = {"t": now, "price": price}
@@ -1387,15 +1476,17 @@ class State:
 # ─────────────────────────────── alerts ────────────────────────────────
 
 EMOJI = {"PARABOLIC": "🚀", "CATALYST": "⚡", "BLACKSWAN": "🦢", "HALT": "⛔", "CRASH": "📉", "INFO": "🟢", "WARN": "⚠️",
-         "BUY": "✅", "TRIM": "💰", "SELL": "🔻", "STOP": "🛑", "RUNNER": "🔥", "EXIT": "🚪", "ENTRY": "👀"}
+         "BUY": "✅", "TRIM": "💰", "SELL": "🔻", "STOP": "🛑", "RUNNER": "🔥", "EXIT": "🚪", "ENTRY": "👀",
+         "OVERNIGHT": "🌙"}
 LABEL = {"PARABOLIC": "PARABOLIC", "CATALYST": "CATALYST", "BLACKSWAN": "BLACK SWAN", "HALT": "HALT",
          "CRASH": "CRASH", "INFO": "Scanner", "WARN": "Scanner warning",
          "BUY": "BUY SETUP", "TRIM": "TAKE PROFIT", "SELL": "SELL", "STOP": "STOP HIT", "RUNNER": "RUNNER WATCH",
-         "EXIT": "EXIT / SELL", "ENTRY": "ENTER?"}
+         "EXIT": "EXIT / SELL", "ENTRY": "ENTER?", "OVERNIGHT": "OVERNIGHT MOVER"}
 NTFY_TAGS = {"PARABOLIC": "rocket", "CATALYST": "zap", "BLACKSWAN": "swan", "HALT": "no_entry",
              "CRASH": "chart_with_downwards_trend", "INFO": "green_circle", "WARN": "warning",
              "BUY": "white_check_mark", "TRIM": "moneybag", "SELL": "small_red_triangle_down", "STOP": "octagonal_sign",
-             "RUNNER": "fire", "EXIT": "door", "ENTRY": "eyes"}
+             "RUNNER": "fire", "EXIT": "door", "ENTRY": "eyes",
+             "OVERNIGHT": "crescent_moon"}
 
 
 @dataclass
@@ -1669,6 +1760,87 @@ class Scanner:
             log.warning("Extended-hours volume feed unavailable — judging %s moves on price only", session)
         return known
 
+    def night_scan(self, now: float) -> list[Alert]:
+        """Overnight (23/5, 21:00–04:00 ET): every stock's Nasdaq price against the last regular close.
+        A +20% move (the rule that caught 13 of 14 extended-hours runners) is confirmed with a real trade
+        tonight and real dollar volume, passed through the split guard, and sent as 🌙 WATCH only: there
+        is no overnight track record yet, so it never says BUY."""
+        td = trade_day(now)
+        start = datetime.combine(td - timedelta(days=1), OVERNIGHT_START, NY).timestamp()
+        night = self.state.d.setdefault("night", {})
+        if night.get("d") != td.isoformat():
+            night.clear()
+            night.update({"d": td.isoformat(), "hi": {}})
+        prices = fetch_night_prices(self.http, sorted(self.universe))
+        if self.universe and not prices:
+            log.warning("Overnight prices unavailable from Nasdaq this cycle")
+        self.last_quick, cands = {}, []
+        for sym, px in prices.items():
+            close = (self.universe.get(sym) or {}).get("last")
+            if not close:
+                continue
+            gain = px / close - 1
+            night["hi"][sym] = max(night["hi"].get(sym, 0.0), px)
+            self.last_quick[sym] = (px, gain, 0.0)
+            if gain >= self.cfg.early_gain and self.cfg.in_range(close):
+                cands.append(sym)
+        cands.sort(key=lambda s: -self.last_quick[s][1])
+        alerts = []
+        uk_open = f"{datetime.combine(td, dtime(4, 0), NY).astimezone(UK):%H:%M}"
+        tag = f" [{self.cfg.name}]" if self.cfg.name else ""
+        for sym in cands[: self.cfg.max_deep_scans]:
+            u = self.universe.get(sym, {})
+            tr = fetch_night_trade(self.http, sym)
+            if not tr or not tr["ts"] or tr["ts"] < start:
+                log.info("%s overnight skipped: no trade since 21:00 ET (stale quote)", sym)
+                continue
+            px, close = tr["price"], u["last"]
+            fix = split_adjusted_prev(close, px, self.daily_stats(sym, now).get("splits") or [], td.isoformat())
+            if fix:
+                log.info("%s overnight: %s", sym, fix[1])
+                close = fix[0]
+                self.split_note[sym] = fix[1]
+            gain = px / close - 1
+            dv = tr["volume"] * px
+            hi = max(night["hi"].get(sym, 0.0), px)
+            if gain < self.cfg.early_gain:
+                continue
+            if dv < self.cfg.min_dv_extended:
+                log.info("%s overnight skipped: %s on only $%s traded tonight", sym, pct(gain), human(dv))
+                continue
+            if px < hi * (1 - self.cfg.near_high):
+                log.info("%s overnight skipped: fading, %s below tonight's high %s", sym, pct(px / hi - 1), fp(hi))
+                continue
+            cats = [c for c in self.state.d["catalysts"].get(sym, []) if now - c["ts"] < 24 * 3600]
+            good = [c for c in cats if c["kind"] == "bullish"]
+            if gain >= 1.5 and not good:
+                # an unexplained 2.5x overnight is more often a reverse split the data hasn't caught up with
+                log.info("%s overnight skipped: %s with no news (possible split not yet in the data)", sym, pct(gain))
+                continue
+            if not self.state.should_alert("OVERNIGHT", sym, px, now, self.cfg.cooldown_min, self.cfg.realert_gain):
+                continue
+            self.last_quick[sym] = (px, gain, 0.0)
+            text, bad = self.catalyst_text(sym, now)
+            cat = self.state.best_catalyst(sym)
+            last_t = datetime.fromtimestamp(tr["ts"], NY)
+            lines = [f"Overnight (Nasdaq / NYSE Arca 23/5) · {u.get('exchange', '')} · {u.get('name', '')}",
+                     f"Price {fp(px)} ({pct(gain)} vs the {fp(close)} close) · tonight's high {fp(hi)}",
+                     f"Tonight's volume {human(tr['volume'])} shares · ${human(dv)} · last trade {last_t:%H:%M} ET",
+                     (f"Catalyst: {cat['title']} ({cat['src']}, {age_str(now - cat['ts'])})" if cat
+                      else "No catalyst found — momentum / possible pump, size carefully"),
+                     "Overnight: thin liquidity, use limit orders only",
+                     clock_line(now)]
+            if self.split_note.get(sym):
+                lines.insert(1, "⚠️ " + self.split_note.pop(sym))
+            al = Alert("OVERNIGHT", sym, f"{pct(gain)} to {fp(px)} overnight", lines,
+                       links_for(sym, u.get("exchange", "")), 5 if good and max(c["w"] for c in good) >= 4 else 4, px)
+            al.call = "NO BUY" if bad else "WATCH"
+            al.decision = [f"{'❌ NO BUY' if bad else '👀 WATCH'}: {sym} at {fp(px)}, overnight move, not proven{tag}",
+                           f"Catalyst: {text} · Up-trend left: unknown (no overnight history yet)",
+                           f"Enter: not overnight · the premarket scan re-checks it from {uk_open} UK (04:00 ET)"]
+            alerts.append(al)
+        return alerts
+
     def cycle(self) -> list[Alert]:
         now = self.clock()
         session = self.cfg.forced_session or session_at(now)
@@ -1690,6 +1862,10 @@ class Scanner:
                 datetime.fromtimestamp(c.ts, NY).date() == datetime.fromtimestamp(now, NY).date()
             if fresh or ongoing_halt:
                 new_cats.append(c)
+
+        if session == "overnight":
+            # 23/5: Yahoo has no overnight bars, so read Nasdaq's quotes instead
+            return self.dispatch(self.night_scan(now), new_cats, session, now)
 
         # 2) cheap scan of every sub-$1 stock
         syms = sorted(self.universe)
@@ -1815,6 +1991,11 @@ class Scanner:
         if self.cfg.exit_alerts:
             alerts += self.exit_watch(charts, session, now)
 
+        return self.dispatch(alerts, new_cats, session, now)
+
+    def dispatch(self, alerts: list[Alert], new_cats: list[Catalyst], session: str, now: float) -> list[Alert]:
+        """Steps 4-6, shared by the day and overnight scans: catalyst exits, decision lines, rank, send."""
+        open_trades = self.state.d.setdefault("trades", {})
         # 4) catalyst alerts (built now so they carry the live price). A plain catalyst for a
         #    stock that is already going parabolic this cycle is folded into that alert.
         running = {a.symbol for a in alerts if a.kind == "PARABOLIC"}
@@ -1852,7 +2033,7 @@ class Scanner:
         for a in out + overflow:
             self.score_record(a, now)
         for a in out:
-            if a.symbol and a.kind in ("PARABOLIC", "CRASH", "BLACKSWAN", "HALT", "CATALYST", "EXIT"):
+            if a.symbol and a.kind in ("PARABOLIC", "CRASH", "BLACKSWAN", "HALT", "CATALYST", "EXIT", "OVERNIGHT"):
                 ba = fetch_bid_ask(self.http, a.symbol)
                 if ba:
                     bid, ask = ba
@@ -1860,7 +2041,7 @@ class Scanner:
                     a.lines.insert(2, f"Bid/ask {fp(bid)} / {fp(ask)} · spread {spread * 100:.1f}%"
                                       + (" ⚠️ wide" if spread > 0.05 else ""))
             self.notifier.send(a)
-            if a.kind in ("PARABOLIC", "CRASH", "BLACKSWAN"):
+            if a.kind in ("PARABOLIC", "CRASH", "BLACKSWAN", "OVERNIGHT"):
                 self.state.record_alert(a.kind, a.symbol, a.price, now)
             self.add_to_watch(a, now)
         if self.cfg.scorecard:
@@ -1874,7 +2055,7 @@ class Scanner:
             self.notifier.send(Alert("INFO", "", f"{len(overflow)} more signals this cycle",
                                      [", ".join(f"{EMOJI[a.kind]} {a.symbol}" for a in overflow)], [], 2))
             for a in overflow:
-                if a.kind in ("PARABOLIC", "CRASH", "BLACKSWAN"):
+                if a.kind in ("PARABOLIC", "CRASH", "BLACKSWAN", "OVERNIGHT"):
                     self.state.record_alert(a.kind, a.symbol, a.price, now)
                 self.add_to_watch(a, now)
         return out + overflow
@@ -2563,7 +2744,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Sub-$1 parabolic / catalyst / black-swan scanner")
     ap.add_argument("--duration", type=int, default=560, help="seconds to keep scanning (default 560)")
     ap.add_argument("--once", action="store_true", help="run a single cycle")
-    ap.add_argument("--session", choices=["premarket", "regular", "afterhours"],
+    ap.add_argument("--session", choices=["overnight", "premarket", "regular", "afterhours"],
                     help="force a session (testing outside market hours)")
     ap.add_argument("--state", default="state.json")
     ap.add_argument("--test-alert", action="store_true", help="send a sample alert to every channel and exit")
@@ -2593,12 +2774,25 @@ def main(argv=None) -> int:
                 f"🚪 EXIT ALL (if you own it): TEST at $0.5600{tag}",
                 "Catalyst: FDA approval, sample (2h ago) · Up-trend left: none expected, the plan is over",
                 "Exit: sell all now · enter again only on a new ENTER? or BUY"]))
+        td = trade_day(now)
+        while not is_trading_day(td):
+            td += timedelta(days=1)
+        session = session_at(now)
+        notifier.send(Alert("INFO", "", "test: market clock (UK)", [
+            f"Now: {SESSION_LABEL.get(session, 'US market closed')} · {clock_line(now)}",
+            *session_times_uk(td),
+            "Overnight = Nasdaq / NYSE Arca 23/5 trading (from 6 Dec 2026); pause 20:00–21:00 ET",
+            "UK and US clocks change on different weekends: times above follow both"], [], 2))
         print("Test alert sent to:", ", ".join(notifier.channels) or "log only (no channels configured)")
         return 0 if notifier.channels else 1
 
     if args.session is None and session_at(time.time()) is None:
-        log.info("US market closed (%s) — nothing to do.", clock_line(time.time()))
-        return 0
+        nxt = next_session_start(time.time(), within=15 * 60)
+        if nxt is None:
+            log.info("US market closed (%s) — nothing to do.", clock_line(time.time()))
+            return 0
+        log.info("Trading resumes at %s — waiting", clock_line(nxt))
+        time.sleep(max(5, nxt - time.time()))
     if not cfg.sec_ua:
         log.warning("SEC_USER_AGENT not set — SEC may refuse filing requests.")
 
@@ -2617,8 +2811,15 @@ def main(argv=None) -> int:
         started = time.time()
         session = args.session or session_at(started)
         if session is None:
-            log.info("Session ended.")
-            break
+            nxt = next_session_start(started)
+            if nxt is None or nxt >= end or args.once:
+                log.info("Session ended.")
+                break
+            log.info("Trading pause — waiting until %s", clock_line(nxt))
+            notifier.resend()
+            state.save()
+            time.sleep(max(5, nxt - time.time()))
+            continue
         try:
             notifier.resend()
             if started - loaded > 3600:          # long runs: keep the stock list and prices fresh

@@ -1,12 +1,15 @@
 name: Scanner under $1
 
 # Times are UTC. US premarket opens 08:00 UTC (summer) / 09:00 UTC (winter) and
-# after-hours ends 00:00 / 01:00 UTC. The script itself checks the real US session
-# (including holidays and clock changes) and exits straight away when closed.
+# after-hours ends 00:00 / 01:00 UTC. From 6 Dec 2026 Nasdaq / NYSE Arca also trade
+# overnight, 21:00–04:00 ET = 01:00–08:00 UTC (summer) / 02:00–09:00 UTC (winter),
+# Sunday night to Thursday night. The script itself checks the real US session
+# (including holidays, the 20:00–21:00 ET pause and clock changes) and exits when closed.
 on:
   schedule:
     - cron: "*/10 8-23 * * 1-5"   # Mon–Fri premarket → evening
     - cron: "*/10 0-1 * * 2-6"    # late after-hours (past midnight UTC)
+    - cron: "*/10 1-7 * * 1-5"    # overnight session (Sun–Thu nights, US time)
   workflow_dispatch:
     inputs:
       test_alert:
@@ -16,7 +19,7 @@ on:
       force_session:
         description: "Pretend the market is open (test outside hours)"
         type: choice
-        options: [auto, premarket, regular, afterhours]
+        options: [auto, overnight, premarket, regular, afterhours]
         default: auto
 
 concurrency:
