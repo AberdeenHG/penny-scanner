@@ -1510,6 +1510,52 @@ class AskHttp(ExplainHttp):
         return super().get_json(url, params, headers, source, timeout)
 
 
+class TestTrendingQuestion(unittest.TestCase):
+    """Ask the bot in general what is trending up: it ranks the strongest live up-trends, WATCH only."""
+
+    def make(self, d, texts):
+        sc, http, st = make_scanner(AskHttp(texts), d)
+        sc.cfg.commands = True
+        sc.load_universe()
+        return sc, http, st
+
+    def test_question_shapes(self):
+        for t in ("what's trending up?", "top movers under $1", "what should I buy today", "any stocks going up",
+                  "best picks 1-20", "which penny stocks are rising"):
+            self.assertTrue(S.is_trend_question(t), t)
+        for t in ("why BFLR", "whats happening with bflr", "list"):
+            self.assertFalse(S.is_trend_question(t), t)
+        self.assertEqual(S.ask_range("top movers under $1"), (0.0, 1.0))
+        self.assertEqual(S.ask_range("what to buy $1 to $20"), (1.0, 20.0))
+        self.assertEqual(S.ask_range("trending between 2 and 10"), (2.0, 10.0))
+        self.assertEqual(S.ask_range("penny stocks going up"), (0.0, 1.0))
+        self.assertEqual(S.ask_range("under 50c"), (0.0, 0.5))
+        self.assertEqual(S.ask_range("over $5"), (5.0, 20.0))
+        self.assertIsNone(S.ask_range("what's trending?"))
+        self.assertEqual(S.explicit_tickers("should I buy BFLR?"), ["BFLR"])
+        self.assertEqual(S.explicit_tickers("WHAT IS TRENDING"), [])
+
+    def test_trending_list(self):
+        with tempfile.TemporaryDirectory() as d:
+            sc, http, st = self.make(d, ["what's trending up under $1?"])
+            self.assertEqual(sc.poll_commands(NOW), 1)
+            sent = " ".join(str(b) for _, b, _, _ in http.sent if b)
+            self.assertIn("TRENDING UP", sent)
+            self.assertIn("1. ROKT", sent)
+            self.assertIn("✅ REAL NEWS", sent)
+            self.assertIn("If you enter: stop", sent)
+            self.assertIn("No BUY", sent)
+            self.assertNotIn("FLAT", sent.split("TRENDING UP", 1)[1])          # flat stock is not trending
+
+    def test_ticker_inside_a_buy_question(self):
+        with tempfile.TemporaryDirectory() as d:
+            sc, http, st = self.make(d, ["should i buy rokt"])
+            self.assertEqual(sc.poll_commands(NOW), 1)
+            sent = " ".join(str(b) for _, b, _, _ in http.sent if b)
+            self.assertIn("CHECK: ROKT", sent)
+            self.assertNotIn("TRENDING UP", sent)
+
+
 class TestAskTheBot(unittest.TestCase):
     """Send the bot a ticker any time (alert or not) and get what is behind the move."""
 

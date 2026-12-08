@@ -52,6 +52,7 @@ from datetime import date, datetime, timedelta, timezone
 from datetime import time as dtime
 from email.utils import parsedate_to_datetime
 from pathlib import Path
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import requests
@@ -876,6 +877,61 @@ def ask_tickers(text: str) -> list[str]:
         c = w.strip("$.'").lower()
         if c.isalpha() and c not in ASK_WORDS and c.upper() not in NOT_TICKERS:
             add(c)
+    return out[:3]
+
+
+TREND_ASK = re.compile(
+    r"\b(trend\w*|buy|buying|top|best|gainers?|movers?|hot|rising|risers?|up[- ]?trend\w*|climb\w*|picks?|"
+    r"recommend\w*|momentum|runners?|winners?|bullish|breakouts?|ideas?|going up|moving up|heading up|"
+    r"stocks? up|what.?s up today|scan|opportunit\w*)\b", re.I)
+# extra words that only appear in a "what's trending?" question, never as the ticker
+TREND_WORDS = {"trend", "trending", "trends", "buy", "buying", "top", "best", "gainer", "gainers", "mover", "movers",
+               "hot", "rising", "riser", "risers", "uptrend", "uptrending", "climbing", "pick", "picks", "recommend",
+               "recommendation", "recommendations", "momentum", "runner", "runners", "winner", "winners", "bullish",
+               "breakout", "breakouts", "idea", "ideas", "heading", "should", "which", "good", "dollar", "dollars",
+               "penny", "cheap", "list", "trade", "trades", "trading", "right", "scan", "opportunity",
+               "opportunities", "market", "markets", "will", "might", "could", "would", "i", "we", "my", "worth",
+               "between", "from", "less", "than", "more", "greater", "below", "above", "cents", "cent", "some",
+               "most", "strong", "strongest", "go", "goes", "higher", "next", "tomorrow", "tonight", "premarket",
+               "overnight", "after", "hours", "be", "currently", "price", "prices", "range", "uk", "us"}
+
+
+def ask_range(text: str) -> tuple[float, float] | None:
+    """Price range named in a question: 'under $1' -> (0, 1), '1-20' / '$1 to $20' -> (1, 20),
+    'over $5' -> (5, 20), 'penny' / 'under a dollar' -> (0, 1). None = not named."""
+    t = (text or "").lower().replace(",", "")
+    num = r"\$?(\d+(?:\.\d+)?)\s*(c|cents?)?"
+
+    def val(n, c):
+        return float(n) / (100 if c else 1)
+
+    m = re.search(num + r"\s*(?:-|–|to|and)\s*" + num, t)
+    if m:
+        lo, hi = sorted((val(m.group(1), m.group(2)), val(m.group(3), m.group(4))))
+        if hi > lo:
+            return lo, hi
+    m = re.search(r"(?:under|below|less than|cheaper than|<)\s*" + num, t)
+    if m:
+        return 0.0, val(m.group(1), m.group(2))
+    m = re.search(r"(?:over|above|more than|greater than|>)\s*" + num, t)
+    if m:
+        lo = val(m.group(1), m.group(2))
+        return lo, 20.0 if lo < 20 else lo * 5
+    if re.search(r"under (?:a|one) dollar|\bpenny\b|\bsub[- ]?\$?1\b", t):
+        return 0.0, 1.0
+    return None
+
+
+def is_trend_question(text: str) -> bool:
+    return bool(TREND_ASK.search(text or ""))
+
+
+def explicit_tickers(text: str) -> list[str]:
+    """$BFLR, or an ALL-CAPS word in a message that isn't all capitals ('should I buy BFLR?')."""
+    t = text or ""
+    out = [w.upper() for w in re.findall(r"\$([A-Za-z]{1,5})\b", t)]
+    if re.search(r"[a-z]", t):
+        out += [w for w in re.findall(r"\b([A-Z]{2,5})\b", t) if w not in NOT_TICKERS and w not in out]
     return out[:3]
 
 
@@ -1751,18 +1807,18 @@ class State:
 
 EMOJI = {"PARABOLIC": "🚀", "CATALYST": "⚡", "BLACKSWAN": "🦢", "HALT": "⛔", "CRASH": "📉", "INFO": "🟢", "WARN": "⚠️",
          "BUY": "✅", "TRIM": "💰", "SELL": "🔻", "STOP": "🛑", "RUNNER": "🔥", "EXIT": "🚪", "ENTRY": "👀",
-         "OVERNIGHT": "🌙", "CONFIRMED": "📰", "NEWSLIST": "📋", "QUERY": "🔎"}
+         "OVERNIGHT": "🌙", "CONFIRMED": "📰", "NEWSLIST": "📋", "QUERY": "🔎", "TRENDING": "📈"}
 LABEL = {"PARABOLIC": "PARABOLIC", "CATALYST": "CATALYST", "BLACKSWAN": "BLACK SWAN", "HALT": "HALT",
          "CRASH": "CRASH", "INFO": "Scanner", "WARN": "Scanner warning",
          "BUY": "BUY SETUP", "TRIM": "TAKE PROFIT", "SELL": "SELL", "STOP": "STOP HIT", "RUNNER": "RUNNER WATCH",
          "EXIT": "EXIT / SELL", "ENTRY": "ENTER?", "OVERNIGHT": "OVERNIGHT MOVER",
-         "CONFIRMED": "CONFIRMED NEWS", "NEWSLIST": "CONFIRMED-NEWS LIST", "QUERY": "CHECK"}
+         "CONFIRMED": "CONFIRMED NEWS", "NEWSLIST": "CONFIRMED-NEWS LIST", "QUERY": "CHECK", "TRENDING": "TRENDING UP"}
 NTFY_TAGS = {"PARABOLIC": "rocket", "CATALYST": "zap", "BLACKSWAN": "swan", "HALT": "no_entry",
              "CRASH": "chart_with_downwards_trend", "INFO": "green_circle", "WARN": "warning",
              "BUY": "white_check_mark", "TRIM": "moneybag", "SELL": "small_red_triangle_down", "STOP": "octagonal_sign",
              "RUNNER": "fire", "EXIT": "door", "ENTRY": "eyes",
              "OVERNIGHT": "crescent_moon", "CONFIRMED": "newspaper", "NEWSLIST": "clipboard",
-             "QUERY": "mag"}
+             "QUERY": "mag", "TRENDING": "chart_with_upwards_trend"}
 
 
 @dataclass
@@ -2231,16 +2287,11 @@ class Scanner:
         lines.append(clock_line(now))
         return Alert("NEWSLIST", "", "today", lines, [], 3)
 
-    def why_report(self, sym: str, now: float) -> Alert:
-        """🔎 A quick check on any stock, alert or not: live price and move, its own news and SEC filings,
-        pump-and-dump signs, and a one-line verdict."""
-        sym = sym.upper()
-        q = fetch_quote(self.http, sym)
-        if not q:
-            return Alert("QUERY", sym, "not found", [f"No live quote for {sym} on Nasdaq / NYSE", clock_line(now)], [], 3)
+    def catalyst_verdict(self, sym: str, now: float, name: str = "") -> tuple[str, dict]:
+        """(one-line verdict, explain() result): REAL NEWS / BAD NEWS / PUMP SIGNS / NO NEWS / NOT CONFIRMED."""
         self.cik_for(sym, lookup=True)
-        ex = self.explain(sym, now, q["name"])
-        cat, why = self.confirmed_catalyst(sym, now)
+        ex = self.explain(sym, now, name)
+        cat, _ = self.confirmed_catalyst(sym, now)
         flag_line = next((ln for ln in ex["lines"] if "Pump signs" in ln), "")
         if cat:
             verdict = f"✅ REAL NEWS: {cat['title'][:90]}"
@@ -2253,6 +2304,142 @@ class Scanner:
         else:
             verdict = "❓ NEWS, NOT CONFIRMED: " + ("weak or promotional news" if "Pump signs: none" in flag_line
                                                   else "not the company's own strong news")
+        return verdict, ex
+
+    def range_universe(self, lo: float, hi: float, now: float) -> dict[str, dict]:
+        """Every Nasdaq / NYSE stock priced lo–hi. The scanner's own list when the range sits inside it,
+        else a fresh Nasdaq screener pull, kept for 6 hours."""
+        if self.cfg.min_price <= lo and hi <= self.cfg.max_price and self.universe:
+            src = self.universe
+        else:
+            cache = getattr(self, "_range_uni", {})
+            self._range_uni = cache
+            hit = cache.get((lo, hi))
+            if hit and now - hit[0] < 6 * 3600:
+                src = hit[1]
+            else:
+                src = fetch_universe(self.http, SimpleNamespace(exchanges=self.cfg.exchanges, min_price=lo,
+                                                                max_price=hi))
+                if src:
+                    cache[(lo, hi)] = (now, src)
+        return {s: u for s, u in src.items() if lo <= (u.get("prev") or u.get("last") or 0) < hi}
+
+    def trending_report(self, lo: float, hi: float, now: float, top: int = 5) -> Alert:
+        """📈 'What's trending up?': the strongest up-trends right now among stocks priced lo–hi.
+        Trending = up 5%+ on the day, still rising over the last 30 minutes, above VWAP, within 10% of the
+        day's high, real dollar volume, split guard passed; ranked by momentum score, bad news / pump signs
+        last. Each with its catalyst verdict and a stop / target if entered. WATCH only: no entry rule has
+        a proven paper record yet, so this never says BUY."""
+        session = self.cfg.forced_session or session_at(now)
+        label = f"${lo:g}–${hi:g}" if lo > 0 else f"under ${hi:g}"
+        uni = self.range_universe(lo, hi, now)
+        if not uni:
+            return Alert("TRENDING", "", label, ["Stock list unavailable from Nasdaq just now, try again shortly",
+                                                 clock_line(now)], [], 2)
+        rows = []          # (rank key, sym, price, gain, lines)
+        if session == "overnight":
+            td = trade_day(now)
+            start = datetime.combine(td - timedelta(days=1), OVERNIGHT_START, NY).timestamp()
+            prices = fetch_night_prices(self.http, sorted(uni))
+            cands = sorted(((px / uni[s]["last"] - 1, s, px) for s, px in prices.items()
+                            if uni.get(s, {}).get("last")), reverse=True)
+            for gain, sym, px in cands[:12]:
+                if gain < 0.05:
+                    break
+                tr = fetch_night_trade(self.http, sym)
+                if not tr or not tr["ts"] or tr["ts"] < start:
+                    continue
+                px, close = tr["price"], uni[sym]["last"]
+                fix = split_adjusted_prev(close, px, self.daily_stats(sym, now).get("splits") or [], td.isoformat())
+                close = fix[0] if fix else close
+                gain, dv = px / close - 1, tr["volume"] * px
+                if gain < 0.05 or dv < self.cfg.min_dv_extended:
+                    continue
+                rows.append((gain, sym, px, gain, [f"{pct(gain)} vs the {fp(close)} close · ${human(dv)} traded tonight",
+                                                   "Overnight: thin, limit orders only · premarket re-check from 04:00 ET"]))
+        else:
+            quick = fetch_spark(self.http, sorted(uni))
+            stale = 30 * 60 if session else 4 * 86400     # market closed: the last session's moves
+            q = {}
+            for sym, s in quick.items():
+                if not self.cfg.forced_session and now - s.ts[-1] > stale:
+                    continue
+                m = quick_metrics(s, uni[sym].get("prev"))
+                if m and m[1] >= 0.05:
+                    q[sym] = m
+            deep = sorted(q, key=lambda s: -(q[s][1] + 2 * max(q[s][2], 0)))[:25]
+            charts = fetch_charts(self.http, deep)
+            ext = session != "regular"
+            known = (set() if not session else
+                     self.fill_extended_volume(charts, session, now) if ext and charts else set(charts))
+            min_dv = (self.cfg.min_dv_extended if ext else self.cfg.min_dv_regular) * 4
+            for sym in deep:
+                s, u = charts.get(sym), uni[sym]
+                if not s or (not self.cfg.forced_session and now - s.ts[-1] > stale):
+                    continue
+                a = analyze(s, u.get("prev"))
+                if not a:
+                    continue
+                if a.day_gain >= 0.15:
+                    fix = split_adjusted_prev(a.prev_close, a.last, self.daily_stats(sym, now).get("splits") or [],
+                                              datetime.fromtimestamp(now, NY).date().isoformat(),
+                                              u.get("prev"), u.get("last"))
+                    if fix:
+                        s.prev_close = fix[0]
+                        a = analyze(s, u.get("prev"))
+                        if not a:
+                            continue
+                dv = a.day_vol * a.last
+                off_high = a.last / a.hod - 1 if a.hod else 0.0
+                if (a.day_gain < 0.05 or a.g30 < 0 or (a.vwap is not None and a.last < a.vwap)
+                        or off_high < -self.cfg.near_high or (sym in known and dv < min_dv)):
+                    continue
+                bits = [f"{pct(a.day_gain)} today", f"{pct(a.g30)} last 30 min",
+                        "above VWAP" if a.vwap else None,
+                        "at the day's high" if off_high > -0.01 else f"{pct(off_high)} off the high",
+                        f"${human(dv)} traded" if sym in known else "volume unknown"]
+                lines = [" · ".join(b for b in bits if b)]
+                plan = runner_plan(s, a, self.cfg)
+                if plan:
+                    lines.append(f"If you enter: stop {fp(plan.stop)} ({pct(-plan.risk_pct)}) · "
+                                 f"target 1 {fp(plan.t1)} ({pct(plan.t1 / plan.entry - 1)})")
+                rows.append((a.score + 10 * min(a.day_gain, 1.0), sym, a.last, a.day_gain, lines))
+        rows.sort(key=lambda r: -r[0])
+        picked = []
+        for _, sym, px, gain, lines in rows[: top + 3]:
+            try:
+                verdict, _ = self.catalyst_verdict(sym, now, uni[sym].get("name", ""))
+            except Exception:
+                log.exception("Catalyst check failed for %s", sym)
+                verdict = "❓ catalyst check failed"
+            bad = 2 if verdict.startswith(("❌", "⚠️")) else 0 if verdict.startswith("✅") else 1
+            picked.append((bad, sym, px, gain, lines, verdict))
+        picked.sort(key=lambda r: r[0])                   # real news first, bad news / pump signs last
+        picked = picked[:top]
+        name = SESSION_LABEL.get(session, session) if session else "Market closed: the last session's moves"
+        out = [f"{name} · {len(uni):,} stocks {label} checked"]
+        for i, (bad, sym, px, gain, lines, verdict) in enumerate(picked, 1):
+            out.append("")
+            out.append(f"{i}. {sym} {fp(px)} ({pct(gain)}) · {uni[sym].get('name', '')[:40]}")
+            out += ["   " + ln for ln in lines] + ["   " + verdict]
+        if not picked:
+            out.append("Nothing is trending up cleanly right now (up 5%+, still rising, above VWAP, near its high)")
+        out += ["", "Ask a ticker (e.g. BFLR) for the full check", clock_line(now)]
+        al = Alert("TRENDING", "", label, out, [], 3)
+        al.call = "WATCH"
+        good = [p[1] for p in picked if p[0] < 2]
+        al.decision = [f"👀 WATCH: {len(picked)} trending up now, {label}" + (f" · best {', '.join(good[:3])}" if good else ""),
+                       "No BUY: no entry rule has a proven paper record yet · ✅ real news ranks highest"]
+        return al
+
+    def why_report(self, sym: str, now: float) -> Alert:
+        """🔎 A quick check on any stock, alert or not: live price and move, its own news and SEC filings,
+        pump-and-dump signs, and a one-line verdict."""
+        sym = sym.upper()
+        q = fetch_quote(self.http, sym)
+        if not q:
+            return Alert("QUERY", sym, "not found", [f"No live quote for {sym} on Nasdaq / NYSE", clock_line(now)], [], 3)
+        verdict, ex = self.catalyst_verdict(sym, now, q["name"])
         t = datetime.fromtimestamp(q["ts"], NY) if q["ts"] else None
         dv = q["volume"] * q["price"] if q["volume"] else None
         lines = [f"{q['status']} · {q['exchange']}",
@@ -2268,7 +2455,8 @@ class Scanner:
 
     def poll_commands(self, now: float) -> int:
         """Answer messages sent to the bot from YOUR chat only: a ticker ('BFLR', 'why BFLR', '$BFLR?'),
-        'list' (today's confirmed-news list) or 'help'. Returns how many were answered."""
+        a general question ('what's trending up?', 'top movers under $1', 'what to buy 1-20'), 'list'
+        (today's confirmed-news list) or 'help'. Returns how many were answered."""
         if not (self.cfg.commands and self.cfg.telegram_token and self.cfg.telegram_chat):
             return 0
         off = self.state.d.get("tg_offset", 0)
@@ -2294,10 +2482,29 @@ class Scanner:
                     al = Alert("QUERY", "", "how to ask", [
                         "Send a ticker to check it: BFLR · why BFLR · $BFLR?",
                         "You get: price + move (any session), its own news, SEC filings, pump signs, a verdict",
+                        "Ask what's trending: what's trending up? · top movers under $1 · what to buy 1-20",
+                        "You get: the strongest up-trends right now, catalyst verdict, stop + target if entered",
                         "list = today's confirmed-news list", clock_line(now)], [], 2)
                 else:
                     al = None
-                    for cand in ask_tickers(text):        # first word that is a real, quoted stock
+                    cands = explicit_tickers(text)
+                    if not cands and is_trend_question(text):
+                        # a general question: try leftover words as tickers ('should i buy bflr'), else the list
+                        cands = [c for c in ask_tickers(text) if c.lower() not in TREND_WORDS]
+                        for cand in cands:
+                            rep_ = self.why_report(cand, now)
+                            if rep_.title != "not found":
+                                al = rep_
+                                break
+                        if al is None:
+                            rng = ask_range(text)
+                            ranges = [rng] if rng else [(0.0, 1.0), (1.0, 20.0)]
+                            reps = [self.trending_report(lo, hi, now) for lo, hi in ranges]
+                            for r in reps[:-1]:
+                                r.lines = note + r.lines
+                                self.notifier.send(r)
+                            al = reps[-1]
+                    for cand in ([] if al else ask_tickers(text)):   # first word that is a real, quoted stock
                         rep_ = self.why_report(cand, now)
                         if rep_.title != "not found":
                             al = rep_
@@ -3339,6 +3546,8 @@ def main(argv=None) -> int:
     ap.add_argument("--state", default="state.json")
     ap.add_argument("--test-alert", action="store_true", help="send a sample alert to every channel and exit")
     ap.add_argument("--why", metavar="TICKER", help="quick check on one stock: price, news, filings, pump signs")
+    ap.add_argument("--trending", metavar="QUESTION", nargs="?", const="what's trending up?",
+                    help="what is trending up now, e.g. --trending 'under $1' (default: under $1 and $1-$20)")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
@@ -3383,6 +3592,17 @@ def main(argv=None) -> int:
         print("\n".join([f"{EMOJI[al.kind]} {al.symbol} — {al.title}"] + al.decision + al.lines))
         if notifier.channels:
             notifier.send(al)
+        return 0
+
+    if args.trending:
+        scanner = Scanner(cfg, http, State(Path(args.state)), notifier)
+        scanner.load_universe()
+        rng = ask_range(args.trending)
+        for lo, hi in ([rng] if rng else [(0.0, 1.0), (1.0, 20.0)]):
+            al = scanner.trending_report(lo, hi, time.time())
+            print("\n".join([f"{EMOJI[al.kind]} {LABEL[al.kind]} — {al.title}"] + al.decision + al.lines) + "\n")
+            if notifier.channels:
+                notifier.send(al)
         return 0
 
     if args.session is None and session_at(time.time()) is None:
