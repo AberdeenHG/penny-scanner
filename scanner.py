@@ -896,10 +896,49 @@ TREND_WORDS = {"trend", "trending", "trends", "buy", "buying", "top", "best", "g
                "overnight", "after", "hours", "be", "currently", "price", "prices", "range", "uk", "us"}
 
 
+EARLY_ASK = re.compile(
+    r"(\b(early|doubl\w*|2x|two ?x|multi-?bagger\w*|explod\w*|moon\w*|next runners?|big runners?|potential)\b"
+    r"|\d+\s*%|\bpercent\b|before (?:it|they) (?:run|go|move)\w*)", re.I)
+TREND_WORDS |= {"early", "earlier", "double", "doubler", "doublers", "doubling", "multibagger", "explode", "moon",
+                "percent", "very", "still", "yet", "but", "potential", "could", "something", "anything", "start",
+                "starting", "began", "begin", "big", "huge", "before", "they", "them", "one", "ones", "x",
+                "thing", "things", "like", "want", "need", "looking", "stuff", "maybe", "soon", "yes", "no"}
+
+
+def is_early_question(text: str) -> bool:
+    return bool(EARLY_ASK.search(text or ""))
+
+
+def double_odds(gain: float, prev: float | None, session: str | None, data: dict | None = None) -> tuple[float, int, str] | None:
+    """(share of past moves that became a +100% day, past moves, group) for a stock up `gain` now, from the
+    60-day study: stocks reaching +100% / stocks reaching this step, same price band and session if 30+."""
+    table = (data if data is not None else load_expected()).get("table") or {}
+    steps = sorted({float(k.rsplit("|", 1)[1]) for k in table})
+    step = max((x for x in steps if x <= gain + 1e-9), default=None)
+    if step is None or step >= 1:
+        return None
+    band = "under1" if prev is not None and prev < 1 else "1to20"
+    sess = "regular" if session == "regular" else "extended"
+    for b, ss in ((band, sess), (band, "all"), ("all", "all")):
+        n0 = (table.get(f"{b}|{ss}|{step:g}") or {}).get("n", 0)
+        n1 = (table.get(f"{b}|{ss}|1") or {}).get("n")
+        if n0 >= 30 and n1 is not None:
+            where = {"under1": "under $1", "1to20": "$1–$20", "all": "all prices"}[b]
+            return n1 / n0, n0, f"+{step * 100:.0f}%, {where}" + ("" if ss == "all" else f", {'regular hours' if ss == 'regular' else 'pre/after-hours'}")
+    return None
+
+
+def odds_text(o: tuple[float, int, str] | None) -> str:
+    if not o:
+        return "Odds of a +100% day: no study data"
+    p, n, grp = o
+    return f"Odds of a +100% day from here: ~1 in {max(1, round(1 / p)) if p > 0 else '50+'} ({n:,} past moves at {grp})"
+
+
 def ask_range(text: str) -> tuple[float, float] | None:
     """Price range named in a question: 'under $1' -> (0, 1), '1-20' / '$1 to $20' -> (1, 20),
     'over $5' -> (5, 20), 'penny' / 'under a dollar' -> (0, 1). None = not named."""
-    t = (text or "").lower().replace(",", "")
+    t = re.sub(r"\d+(?:\.\d+)?\s*(?:%|percent)|\b\d+x\b", " ", (text or "").lower().replace(",", ""))
     num = r"\$?(\d+(?:\.\d+)?)\s*(c|cents?)?"
 
     def val(n, c):
@@ -1807,18 +1846,18 @@ class State:
 
 EMOJI = {"PARABOLIC": "🚀", "CATALYST": "⚡", "BLACKSWAN": "🦢", "HALT": "⛔", "CRASH": "📉", "INFO": "🟢", "WARN": "⚠️",
          "BUY": "✅", "TRIM": "💰", "SELL": "🔻", "STOP": "🛑", "RUNNER": "🔥", "EXIT": "🚪", "ENTRY": "👀",
-         "OVERNIGHT": "🌙", "CONFIRMED": "📰", "NEWSLIST": "📋", "QUERY": "🔎", "TRENDING": "📈"}
+         "OVERNIGHT": "🌙", "CONFIRMED": "📰", "NEWSLIST": "📋", "QUERY": "🔎", "TRENDING": "📈", "EARLY": "🌱"}
 LABEL = {"PARABOLIC": "PARABOLIC", "CATALYST": "CATALYST", "BLACKSWAN": "BLACK SWAN", "HALT": "HALT",
          "CRASH": "CRASH", "INFO": "Scanner", "WARN": "Scanner warning",
          "BUY": "BUY SETUP", "TRIM": "TAKE PROFIT", "SELL": "SELL", "STOP": "STOP HIT", "RUNNER": "RUNNER WATCH",
          "EXIT": "EXIT / SELL", "ENTRY": "ENTER?", "OVERNIGHT": "OVERNIGHT MOVER",
-         "CONFIRMED": "CONFIRMED NEWS", "NEWSLIST": "CONFIRMED-NEWS LIST", "QUERY": "CHECK", "TRENDING": "TRENDING UP"}
+         "CONFIRMED": "CONFIRMED NEWS", "NEWSLIST": "CONFIRMED-NEWS LIST", "QUERY": "CHECK", "TRENDING": "TRENDING UP", "EARLY": "EARLY RUNNERS"}
 NTFY_TAGS = {"PARABOLIC": "rocket", "CATALYST": "zap", "BLACKSWAN": "swan", "HALT": "no_entry",
              "CRASH": "chart_with_downwards_trend", "INFO": "green_circle", "WARN": "warning",
              "BUY": "white_check_mark", "TRIM": "moneybag", "SELL": "small_red_triangle_down", "STOP": "octagonal_sign",
              "RUNNER": "fire", "EXIT": "door", "ENTRY": "eyes",
              "OVERNIGHT": "crescent_moon", "CONFIRMED": "newspaper", "NEWSLIST": "clipboard",
-             "QUERY": "mag", "TRENDING": "chart_with_upwards_trend"}
+             "QUERY": "mag", "TRENDING": "chart_with_upwards_trend", "EARLY": "seedling"}
 
 
 @dataclass
@@ -2324,17 +2363,22 @@ class Scanner:
                     cache[(lo, hi)] = (now, src)
         return {s: u for s, u in src.items() if lo <= (u.get("prev") or u.get("last") or 0) < hi}
 
-    def trending_report(self, lo: float, hi: float, now: float, top: int = 5) -> Alert:
+    def trending_report(self, lo: float, hi: float, now: float, top: int = 5, early: bool = False) -> Alert:
         """📈 'What's trending up?': the strongest up-trends right now among stocks priced lo–hi.
         Trending = up 5%+ on the day, still rising over the last 30 minutes, above VWAP, within 10% of the
         day's high, real dollar volume, split guard passed; ranked by momentum score, bad news / pump signs
         last. Each with its catalyst verdict and a stop / target if entered. WATCH only: no entry rule has
-        a proven paper record yet, so this never says BUY."""
+        a proven paper record yet, so this never says BUY.
+        early=True: 🌱 'could go 100%+ but still early': up +20% to +50% (the study: going earlier than +20%
+        only adds noise), at or near the day's high and still rising, ranked by the 100%+ day score, each
+        with the real odds of a +100% day from that stage."""
         session = self.cfg.forced_session or session_at(now)
+        kind = "EARLY" if early else "TRENDING"
+        g_lo, g_hi = (0.20, 0.50) if early else (0.05, 99.0)
         label = f"${lo:g}–${hi:g}" if lo > 0 else f"under ${hi:g}"
         uni = self.range_universe(lo, hi, now)
         if not uni:
-            return Alert("TRENDING", "", label, ["Stock list unavailable from Nasdaq just now, try again shortly",
+            return Alert(kind, "", label, ["Stock list unavailable from Nasdaq just now, try again shortly",
                                                  clock_line(now)], [], 2)
         rows = []          # (rank key, sym, price, gain, lines)
         if session == "overnight":
@@ -2343,8 +2387,8 @@ class Scanner:
             prices = fetch_night_prices(self.http, sorted(uni))
             cands = sorted(((px / uni[s]["last"] - 1, s, px) for s, px in prices.items()
                             if uni.get(s, {}).get("last")), reverse=True)
-            for gain, sym, px in cands[:12]:
-                if gain < 0.05:
+            for gain, sym, px in [c for c in cands if c[0] <= g_hi + 0.2][:12]:
+                if gain < g_lo:
                     break
                 tr = fetch_night_trade(self.http, sym)
                 if not tr or not tr["ts"] or tr["ts"] < start:
@@ -2353,10 +2397,13 @@ class Scanner:
                 fix = split_adjusted_prev(close, px, self.daily_stats(sym, now).get("splits") or [], td.isoformat())
                 close = fix[0] if fix else close
                 gain, dv = px / close - 1, tr["volume"] * px
-                if gain < 0.05 or dv < self.cfg.min_dv_extended:
+                if not g_lo <= gain <= g_hi or dv < self.cfg.min_dv_extended:
                     continue
-                rows.append((gain, sym, px, gain, [f"{pct(gain)} vs the {fp(close)} close · ${human(dv)} traded tonight",
-                                                   "Overnight: thin, limit orders only · premarket re-check from 04:00 ET"]))
+                lines = [f"{pct(gain)} vs the {fp(close)} close · ${human(dv)} traded tonight",
+                         "Overnight: thin, limit orders only · premarket re-check from 04:00 ET"]
+                if early:
+                    lines.insert(1, odds_text(double_odds(gain, close, session)) + " · no overnight history yet")
+                rows.append((gain, sym, px, gain, lines))
         else:
             quick = fetch_spark(self.http, sorted(uni))
             stale = 30 * 60 if session else 4 * 86400     # market closed: the last session's moves
@@ -2365,7 +2412,7 @@ class Scanner:
                 if not self.cfg.forced_session and now - s.ts[-1] > stale:
                     continue
                 m = quick_metrics(s, uni[sym].get("prev"))
-                if m and m[1] >= 0.05:
+                if m and g_lo * 0.75 <= m[1] <= g_hi * 1.3:
                     q[sym] = m
             deep = sorted(q, key=lambda s: -(q[s][1] + 2 * max(q[s][2], 0)))[:25]
             charts = fetch_charts(self.http, deep)
@@ -2391,8 +2438,9 @@ class Scanner:
                             continue
                 dv = a.day_vol * a.last
                 off_high = a.last / a.hod - 1 if a.hod else 0.0
-                if (a.day_gain < 0.05 or a.g30 < 0 or (a.vwap is not None and a.last < a.vwap)
-                        or off_high < -self.cfg.near_high or (sym in known and dv < min_dv)):
+                if (not g_lo <= a.day_gain <= g_hi or a.g30 < 0 or (a.vwap is not None and a.last < a.vwap)
+                        or off_high < -self.cfg.near_high or (sym in known and dv < min_dv)
+                        or (early and (a.g15 < 0 or off_high < -0.05))):
                     continue
                 bits = [f"{pct(a.day_gain)} today", f"{pct(a.g30)} last 30 min",
                         "above VWAP" if a.vwap else None,
@@ -2403,7 +2451,14 @@ class Scanner:
                 if plan:
                     lines.append(f"If you enter: stop {fp(plan.stop)} ({pct(-plan.risk_pct)}) · "
                                  f"target 1 {fp(plan.t1)} ({pct(plan.t1 / plan.entry - 1)})")
-                rows.append((a.score + 10 * min(a.day_gain, 1.0), sym, a.last, a.day_gain, lines))
+                rank = a.score + 10 * min(a.day_gain, 1.0)
+                if early:
+                    sc_, why = runner_score(a, u, self.daily_stats(sym, now),
+                                            self.state.d["catalysts"].get(sym, []), session or "regular", now)
+                    rank = sc_
+                    lines.insert(1, odds_text(double_odds(a.day_gain, a.prev_close, session)))
+                    lines.insert(2, f"100%+ day score {sc_:.0f}/100" + (f": {', '.join(why[:4])}" if why else ""))
+                rows.append((rank, sym, a.last, a.day_gain, lines))
         rows.sort(key=lambda r: -r[0])
         picked = []
         for _, sym, px, gain, lines in rows[: top + 3]:
@@ -2423,12 +2478,18 @@ class Scanner:
             out.append(f"{i}. {sym} {fp(px)} ({pct(gain)}) · {uni[sym].get('name', '')[:40]}")
             out += ["   " + ln for ln in lines] + ["   " + verdict]
         if not picked:
-            out.append("Nothing is trending up cleanly right now (up 5%+, still rising, above VWAP, near its high)")
+            out.append("Nothing early right now (+20% to +50%, at its high, still rising, above VWAP)" if early else
+                       "Nothing is trending up cleanly right now (up 5%+, still rising, above VWAP, near its high)")
+        if early:
+            base = double_odds(0.2, 0.5 if hi <= 1 else 5, session)
+            out += ["", "Why +20%: going in earlier only added noise in the study, it did not catch more runners"
+                    + (f" · at +20% ~1 in {round(1 / base[0])} became a +100% day" if base and base[0] else "")]
         out += ["", "Ask a ticker (e.g. BFLR) for the full check", clock_line(now)]
-        al = Alert("TRENDING", "", label, out, [], 3)
+        al = Alert(kind, "", label, out, [], 3)
         al.call = "WATCH"
         good = [p[1] for p in picked if p[0] < 2]
-        al.decision = [f"👀 WATCH: {len(picked)} trending up now, {label}" + (f" · best {', '.join(good[:3])}" if good else ""),
+        what = "early, could run 100%+" if early else "trending up now"
+        al.decision = [f"👀 WATCH: {len(picked)} {what}, {label}" + (f" · best {', '.join(good[:3])}" if good else ""),
                        "No BUY: no entry rule has a proven paper record yet · ✅ real news ranks highest"]
         return al
 
@@ -2484,11 +2545,12 @@ class Scanner:
                         "You get: price + move (any session), its own news, SEC filings, pump signs, a verdict",
                         "Ask what's trending: what's trending up? · top movers under $1 · what to buy 1-20",
                         "You get: the strongest up-trends right now, catalyst verdict, stop + target if entered",
+                        "Early runners: could go 100% but still early? · early movers under $1 · next doubler 1-20",
                         "list = today's confirmed-news list", clock_line(now)], [], 2)
                 else:
                     al = None
                     cands = explicit_tickers(text)
-                    if not cands and is_trend_question(text):
+                    if not cands and (is_trend_question(text) or is_early_question(text)):
                         # a general question: try leftover words as tickers ('should i buy bflr'), else the list
                         cands = [c for c in ask_tickers(text) if c.lower() not in TREND_WORDS]
                         for cand in cands:
@@ -2499,7 +2561,8 @@ class Scanner:
                         if al is None:
                             rng = ask_range(text)
                             ranges = [rng] if rng else [(0.0, 1.0), (1.0, 20.0)]
-                            reps = [self.trending_report(lo, hi, now) for lo, hi in ranges]
+                            early = is_early_question(text)
+                            reps = [self.trending_report(lo, hi, now, early=early) for lo, hi in ranges]
                             for r in reps[:-1]:
                                 r.lines = note + r.lines
                                 self.notifier.send(r)
@@ -3599,7 +3662,7 @@ def main(argv=None) -> int:
         scanner.load_universe()
         rng = ask_range(args.trending)
         for lo, hi in ([rng] if rng else [(0.0, 1.0), (1.0, 20.0)]):
-            al = scanner.trending_report(lo, hi, time.time())
+            al = scanner.trending_report(lo, hi, time.time(), early=is_early_question(args.trending))
             print("\n".join([f"{EMOJI[al.kind]} {LABEL[al.kind]} — {al.title}"] + al.decision + al.lines) + "\n")
             if notifier.channels:
                 notifier.send(al)

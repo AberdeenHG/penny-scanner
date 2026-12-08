@@ -1547,6 +1547,40 @@ class TestTrendingQuestion(unittest.TestCase):
             self.assertIn("No BUY", sent)
             self.assertNotIn("FLAT", sent.split("TRENDING UP", 1)[1])          # flat stock is not trending
 
+    def test_early_runners(self):
+        self.assertTrue(S.is_early_question("some thing that could go above 100% but still very early"))
+        self.assertIsNone(S.ask_range("could go above 100% but still very early"))     # 100% is not a price
+        self.assertEqual(S.ask_range("early movers under $1"), (0.0, 1.0))
+        table = {"table": {"under1|extended|0.2": {"n": 400}, "under1|extended|1": {"n": 40},
+                           "under1|extended|0.3": {"n": 200}}}
+        p, n, grp = S.double_odds(0.25, 0.5, "premarket", table)
+        self.assertEqual((round(p, 2), n), (0.1, 400))
+        self.assertIn("~1 in 10", S.odds_text((p, n, grp)))
+        self.assertIsNone(S.double_odds(0.1, 0.5, "premarket", table))                  # under +20%: no call
+        with tempfile.TemporaryDirectory() as d:
+            sc, http, st = self.make(d, ["some thing that could go above 100% but still very early"])
+            self.assertEqual(sc.poll_commands(NOW), 1)
+            sent = " ".join(str(b) for _, b, _, _ in http.sent if b)
+            self.assertIn("EARLY RUNNERS", sent)
+            self.assertNotIn("1. ROKT", sent)              # already +150%: too late to be early
+            self.assertIn("Nothing early right now", sent)
+
+    def test_early_runner_is_listed(self):
+        bars, t, price = [], et(2026, 11, 9, 4, 0), 0.55
+        while t <= NOW:                                   # a steady climb to +30%, at its high
+            p = 0.55 * (1 + 0.30 * (t - et(2026, 11, 9, 4, 0)) / (NOW - et(2026, 11, 9, 4, 0)))
+            bars.append((int(t), price, p * 1.001, price * 0.999, p, 20_000))
+            price, t = p, t + 60
+        with tempfile.TemporaryDirectory() as d:
+            sc, http, st = self.make(d, ["early movers under $1 that could double"])
+            http.charts["FLAT"] = chart_json("FLAT", 0.55, bars)
+            self.assertEqual(sc.poll_commands(NOW), 1)
+            sent = " ".join(str(b) for _, b, _, _ in http.sent if b)
+            self.assertIn("1. FLAT", sent)
+            self.assertIn("Odds of a +100% day from here", sent)
+            self.assertIn("100%+ day score", sent)
+            self.assertNotIn("ROKT", sent.split("EARLY RUNNERS", 1)[1].split("Why +20%")[0])
+
     def test_ticker_inside_a_buy_question(self):
         with tempfile.TemporaryDirectory() as d:
             sc, http, st = self.make(d, ["should i buy rokt"])
