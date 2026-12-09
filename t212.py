@@ -1,0 +1,502 @@
+"""Trading 212 auto-trader for the penny scanner.
+
+Places real orders through the official Trading 212 Public API (beta) when the scanner sends
+its own BUY / TAKE PROFIT / SELL / STOP / EXIT alerts. OFF unless T212_ENABLED=on, and it uses
+the PRACTICE (demo) account unless T212_MODE=live.
+
+What it does
+  BUY alert      → limit buy, pay no more than the alert price + T212_MAX_SLIP (1%), DAY order,
+                   sized to T212_PER_TRADE in your account currency (whole shares)
+  buy filled     → protective stop-sell (good till cancelled) at the scanner's stop
+  TAKE PROFIT    → market-sell half (or 3/4 once target 2 is hit), new stop for the rest
+  SELL/STOP/EXIT → cancel the stop, market-sell everything the bot bought
+  15:55 ET       → sells anything still open (T212_FLAT_BY_CLOSE=on), the scanner's plans are intraday
+It only ever sells shares it bought itself, never your other holdings.
+
+Settings (GitHub → Settings → Secrets and variables → Actions)
+  secrets:   T212_API_KEY, T212_API_SECRET
+  variables: T212_ENABLED      on | off (default off)        — the kill switch
+             T212_MODE         practice | live (default practice)
+             T212_PER_TRADE    money per trade, account currency (default 50)
+             T212_MAX_TRADES   new buys per scanner per day (default 5)
+             T212_MAX_OPEN     positions open at once per scanner (default 3)
+             T212_SIGNALS      which alerts buy: BUY, ENTER, WATCH (default BUY)
+             T212_LIVE_UNPROVEN  on to allow ENTER/WATCH buys with real money (default off)
+             T212_EXTENDED     on to also buy in pre/after-hours with market orders (default off)
+             T212_MAX_SLIP     highest % over the alert price to pay (default 0.01)
+             T212_BUY_TIMEOUT_MIN  cancel an unfilled buy after this many minutes (default 5)
+             T212_FLAT_BY_CLOSE    on | off (default on)
+
+Safety: order requests are never retried (the API is not idempotent, a retry can buy twice);
+an unclear result is checked against your positions on the next cycle instead.
+"""
+from __future__ import annotations
+
+import logging
+import math
+import os
+import time
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+import requests
+
+log = logging.getLogger("t212")
+NY = ZoneInfo("America/New_York")
+HOSTS = {"practice": "https://demo.trading212.com", "live": "https://live.trading212.com"}
+BUY_KINDS = ("BUY", "ENTRY", "PARABOLIC", "BLACKSWAN", "RUNNER")
+SELL_ALL_KINDS = ("STOP", "SELL", "EXIT")
+# seconds between calls, from the API docs (per account)
+MIN_GAP = {"positions": 1.1, "summary": 5.1, "instruments": 50.5, "limit": 2.1, "stop": 2.1, "order": 1.1}
+
+
+class OrderUnclear(Exception):
+    """An order request whose result we can't know (timeout, 5xx). Never retried."""
+
+
+class ApiError(Exception):
+    def __init__(self, status: int, text: str) -> None:
+        super().__init__(f"HTTP {status}: {text[:200]}")
+        self.status, self.text = status, text
+
+
+def _on(env, name, default="off") -> bool:
+    return (env.get(name) or default).strip().lower() in ("on", "true", "yes", "1")
+
+
+def _num(env, name, default: float) -> float:
+    try:
+        return float(env.get(name) or default)
+    except ValueError:
+        return default
+
+
+def fp(p: float | None) -> str:
+    if p is None:
+        return "?"
+    return f"${p:.4f}" if p < 1 else f"${p:.2f}"
+
+
+def tick_round(price: float) -> float:
+    """US price increments: $0.0001 under $1, $0.01 from $1."""
+    return round(price, 4) if price < 1 else round(price, 2)
+
+
+class Api:
+    def __init__(self, mode: str, key: str, secret: str, session: requests.Session | None = None) -> None:
+        self.base = HOSTS[mode]
+        self.s = session or requests.Session()
+        self.s.auth = (key, secret)  # HTTP Basic: key is the username, secret the password
+        self.last: dict[str, float] = {}
+
+    def _wait(self, bucket: str) -> None:
+        gap = MIN_GAP.get(bucket, 0)
+        dt = time.time() - self.last.get(bucket, 0)
+        if dt < gap:
+            time.sleep(gap - dt)
+        self.last[bucket] = time.time()
+
+    def get(self, path: str, bucket: str, params: dict | None = None):
+        for attempt in range(3):          # reads are safe to retry
+            self._wait(bucket)
+            try:
+                r = self.s.get(self.base + path, params=params, timeout=15)
+            except requests.RequestException as e:
+                if attempt == 2:
+                    raise ApiError(0, str(e))
+                time.sleep(2)
+                continue
+            if r.status_code == 429 or r.status_code >= 500:
+                time.sleep(3 * (attempt + 1))
+                continue
+            if r.status_code >= 400:
+                raise ApiError(r.status_code, r.text)
+            return r.json() if r.content else None
+        raise ApiError(429, "rate limited")
+
+    def post(self, path: str, body: dict, bucket: str):
+        """Order placement: exactly one attempt."""
+        self._wait(bucket)
+        try:
+            r = self.s.post(self.base + path, json=body, timeout=20)
+        except requests.RequestException as e:
+            raise OrderUnclear(str(e))
+        if r.status_code >= 500:
+            raise OrderUnclear(f"HTTP {r.status_code}")
+        if r.status_code >= 400:
+            raise ApiError(r.status_code, r.text)
+        return r.json() if r.content else {}
+
+    def delete(self, path: str) -> bool:
+        """Cancel an order. True if cancelled or already gone."""
+        try:
+            r = self.s.delete(self.base + path, timeout=15)
+        except requests.RequestException:
+            return False
+        return r.status_code < 300 or r.status_code == 404
+
+    # endpoints
+    def summary(self):
+        return self.get("/api/v0/equity/account/summary", "summary")
+
+    def instruments(self):
+        return self.get("/api/v0/equity/metadata/instruments", "instruments")
+
+    def positions(self, ticker: str | None = None) -> list:
+        return self.get("/api/v0/equity/positions", "positions", {"ticker": ticker} if ticker else None) or []
+
+    def active_orders(self) -> list:
+        return self.get("/api/v0/equity/orders", "order") or []
+
+    def limit(self, ticker, qty, price):
+        return self.post("/api/v0/equity/orders/limit", {"ticker": ticker, "quantity": qty,
+                                                         "limitPrice": price, "timeValidity": "DAY"}, "limit")
+
+    def market(self, ticker, qty, extended=False):
+        return self.post("/api/v0/equity/orders/market",
+                         {"ticker": ticker, "quantity": qty, "extendedHours": extended}, "market")
+
+    def stop(self, ticker, qty, price):
+        return self.post("/api/v0/equity/orders/stop", {"ticker": ticker, "quantity": qty, "stopPrice": price,
+                                                        "timeValidity": "GOOD_TILL_CANCEL"}, "stop")
+
+    def cancel(self, order_id) -> bool:
+        return self.delete(f"/api/v0/equity/orders/{order_id}")
+
+
+class Trader:
+    def __init__(self, env=None, api: Api | None = None, notify=None, state: dict | None = None,
+                 fx_fetch=None, clock=time.time) -> None:
+        env = os.environ if env is None else env
+        self.enabled = _on(env, "T212_ENABLED")
+        self.mode = "live" if (env.get("T212_MODE") or "").strip().lower() == "live" else "practice"
+        key, secret = env.get("T212_API_KEY") or "", env.get("T212_API_SECRET") or ""
+        if self.enabled and not (key and secret) and api is None:
+            log.warning("T212_ENABLED is on but T212_API_KEY / T212_API_SECRET are missing — auto-trading off")
+            self.enabled = False
+        self.api = api or (Api(self.mode, key, secret) if self.enabled else None)
+        self.per_trade = _num(env, "T212_PER_TRADE", 50)
+        self.max_trades = int(_num(env, "T212_MAX_TRADES", 5))
+        self.max_open = int(_num(env, "T212_MAX_OPEN", 3))
+        self.signals = {x.strip().upper().rstrip("?") for x in (env.get("T212_SIGNALS") or "BUY").split(",") if x.strip()}
+        if self.mode == "live" and not _on(env, "T212_LIVE_UNPROVEN"):
+            self.signals &= {"BUY"}       # real money only on the scanner's proven BUY calls
+        self.extended = _on(env, "T212_EXTENDED")
+        self.slip = _num(env, "T212_MAX_SLIP", 0.01)
+        self.buy_timeout = _num(env, "T212_BUY_TIMEOUT_MIN", 5) * 60
+        self.flat_by_close = _on(env, "T212_FLAT_BY_CLOSE", "on")
+        self.notify = notify or (lambda text: None)
+        self.fx_fetch = fx_fetch or yahoo_fx
+        self.clock = clock
+        self.state: dict = {}
+        self.attach(state if state is not None else {})
+        self.tickers: dict[str, dict] | None = None
+        self.currency: str | None = None
+        self.fx: tuple[float, float] | None = None   # (rate, fetched at)
+        self.label = "practice" if self.mode == "practice" else "REAL MONEY"
+        if self.enabled:
+            log.info("Trading 212 auto-trading ON (%s) · %.0f per trade · signals %s",
+                     self.mode, self.per_trade, ",".join(sorted(self.signals)) or "none")
+
+    # ── state ────────────────────────────────────────────────────────────
+    def attach(self, state: dict) -> None:
+        """state = the scanner's state dict; the bot keeps its own part under "t212"."""
+        self.state = state
+        book = state.setdefault("t212", {})
+        book.setdefault("pos", {})
+        book.setdefault("days", {})
+        book.setdefault("log", [])
+
+    @property
+    def book(self) -> dict:
+        return self.state["t212"]
+
+    def today(self) -> str:
+        return datetime.fromtimestamp(self.clock(), NY).date().isoformat()
+
+    def record(self, text: str) -> None:
+        self.book["log"] = (self.book["log"] + [f"{datetime.fromtimestamp(self.clock(), NY):%m-%d %H:%M} {text}"])[-100:]
+        log.info("T212 %s", text)
+
+    # ── lookups ──────────────────────────────────────────────────────────
+    def ticker_for(self, sym: str) -> dict | None:
+        if self.tickers is None:
+            rows = self.api.instruments() or []
+            self.tickers = {}
+            for r in rows:
+                t = r.get("ticker") or ""
+                if r.get("type") == "STOCK" and t.endswith("_US_EQ") and r.get("shortName"):
+                    self.tickers.setdefault(r["shortName"].upper(), r)
+            log.info("Trading 212: %d US stocks tradable", len(self.tickers))
+        return self.tickers.get(sym.upper())
+
+    def account_currency(self) -> str:
+        if not self.currency:
+            self.currency = ((self.api.summary() or {}).get("currency") or "GBP").upper()
+        return self.currency
+
+    def usd_per_unit(self) -> float | None:
+        cur = self.account_currency()
+        if cur == "USD":
+            return 1.0
+        if self.fx and self.clock() - self.fx[1] < 1800:
+            return self.fx[0]
+        rate = self.fx_fetch(cur)
+        if rate:
+            self.fx = (rate, self.clock())
+        return rate
+
+    def held_qty(self, ticker: str) -> tuple[float, float]:
+        """(total shares owned, shares free to sell) for one ticker."""
+        for p in self.api.positions(ticker):
+            if (p.get("instrument") or {}).get("ticker", ticker) == ticker:
+                return float(p.get("quantity") or 0), float(p.get("quantityAvailableForTrading") or 0)
+        return 0.0, 0.0
+
+    # ── the alert hook ───────────────────────────────────────────────────
+    def on_alert(self, al, plan: dict | None, session: str | None) -> list[str]:
+        """Called just before an alert is sent. Returns lines to add to that alert."""
+        if not self.enabled or not al.symbol or al.symbol == "TEST":
+            return []
+        try:
+            if al.kind in SELL_ALL_KINDS:
+                return self.exit(al.symbol, 1.0, al.kind.lower(), plan, session)
+            if al.kind == "TRIM":
+                part = 0.75 if (plan or {}).get("t2_hit") else 0.5
+                return self.exit(al.symbol, part, "take profit", plan, session)
+            if al.kind in BUY_KINDS:
+                return self.enter(al, plan, session)
+        except ApiError as e:
+            self.record(f"{al.symbol} error {e}")
+            return [f"🤖 Trading 212 ({self.label}): error, nothing done — {short_error(e)}"]
+        return []
+
+    def signal_of(self, al) -> str | None:
+        if al.call == "BUY":
+            return "BUY"
+        if al.kind == "ENTRY":
+            return "ENTER"
+        if al.call == "WATCH":
+            return "WATCH"
+        return None
+
+    def enter(self, al, plan: dict | None, session: str | None) -> list[str]:
+        sym, sig = al.symbol, self.signal_of(al)
+        if sig not in self.signals:
+            return []
+        pre = f"🤖 Trading 212 ({self.label}):"
+        if sym in self.book["pos"]:
+            return []                                   # already in it
+        if not plan or not plan.get("open") or not plan.get("stop"):
+            return [f"{pre} no stop in the plan, not buying"]
+        price = al.price or plan.get("entry")
+        if not price or plan["stop"] >= price:
+            return [f"{pre} stop is not below the price, not buying"]
+        if session != "regular" and not self.extended:
+            return [f"{pre} skipped, buys only in regular US hours (T212_EXTENDED is off)"]
+        if self.book["days"].get(self.today(), 0) >= self.max_trades:
+            return [f"{pre} skipped, daily limit of {self.max_trades} buys reached"]
+        if len(self.book["pos"]) >= self.max_open:
+            return [f"{pre} skipped, already {len(self.book['pos'])} positions open (max {self.max_open})"]
+        inst = self.ticker_for(sym)
+        if not inst:
+            return [f"{pre} {sym} isn't available on Trading 212, skipped"]
+        rate = self.usd_per_unit()
+        if not rate:
+            return [f"{pre} couldn't get the exchange rate, not buying"]
+        limit = tick_round(price * (1 + self.slip))
+        qty = math.floor(self.per_trade * rate / limit)
+        if inst.get("maxOpenQuantity"):
+            qty = min(qty, int(inst["maxOpenQuantity"]))
+        if qty < 1:
+            return [f"{pre} {self.per_trade:.0f} {self.currency} buys less than one share, skipped"]
+        ticker = inst["ticker"]
+        before, _ = self.held_qty(ticker)
+        rec = {"sym": sym, "ticker": ticker, "want": qty, "before": before, "qty": 0, "ts": self.clock(),
+               "stop": tick_round(plan["stop"]), "status": "pending", "id": None, "stop_id": None, "closing": 0.0,
+               "unclear": 0}
+        try:
+            if session == "regular":
+                o = self.api.limit(ticker, qty, limit)
+                how = f"limit buy {qty:,} shares, pay no more than {fp(limit)}"
+            else:
+                o = self.api.market(ticker, qty, extended=True)
+                how = f"market buy {qty:,} shares ({session})"
+            rec["id"] = o.get("id")
+        except OrderUnclear as e:
+            rec["status"] = "unclear"
+            how = f"buy of {qty:,} shares sent, reply unclear ({e}); checking next cycle, NOT resending"
+        except ApiError as e:
+            self.record(f"{sym} buy refused {e}")
+            return [f"{pre} buy refused — {short_error(e)}"]
+        self.book["pos"][sym] = rec
+        days = self.book["days"]
+        days[self.today()] = days.get(self.today(), 0) + 1
+        for d in [d for d in days if d != self.today()]:
+            days.pop(d)
+        self.record(f"{sym} {how}")
+        return [f"{pre} {how} (~{qty * limit / rate:,.0f} {self.currency}) · stop {fp(rec['stop'])} goes in once filled"]
+
+    def exit(self, sym: str, part: float, why: str, plan: dict | None, session: str | None) -> list[str]:
+        rec = self.book["pos"].get(sym)
+        if not rec:
+            return []
+        pre = f"🤖 Trading 212 ({self.label}):"
+        if plan and plan.get("stop"):
+            rec["stop"] = tick_round(plan["stop"])     # stop may have moved (breakeven / trailing)
+        if rec["status"] != "filled":
+            # not (fully) bought yet: cancel the buy; any part-fill is sold when the next check finds it
+            if rec.get("id"):
+                self.api.cancel(rec["id"])
+            rec["closing"] = 1.0
+            self.record(f"{sym} {why}: buy cancelled before fill")
+            return [f"{pre} {why}: unfilled buy cancelled"]
+        sold = self.sell(rec, part, session)
+        if sold is None:
+            return [f"{pre} {why}: couldn't sell yet (shares locked), will retry next cycle"]
+        left = rec["qty"]
+        msg = f"{pre} {why}: sold {sold:,.0f} shares at market"
+        if left > 0:
+            msg += f", {left:,.0f} left with stop {fp(rec['stop'])}"
+        return [msg]
+
+    def sell(self, rec: dict, part: float, session: str | None) -> float | None:
+        """Cancel the protective stop, market-sell `part` of what the bot holds, re-protect the rest.
+        Returns shares sold, or None if the shares couldn't be freed."""
+        if rec.get("stop_id"):
+            self.api.cancel(rec["stop_id"])
+            rec["stop_id"] = None
+        total, free = 0.0, 0.0
+        for _ in range(4):                      # a cancelled stop takes a moment to release the shares
+            total, free = self.held_qty(rec["ticker"])
+            if free >= min(rec["qty"], total - rec["before"]):
+                break
+            time.sleep(1.5)
+        mine = max(0.0, min(rec["qty"], total - rec["before"]))   # never touch shares you held before
+        if mine <= 0:
+            self.close(rec, "no shares left (stop may have filled)")
+            return 0.0
+        n = mine if part >= 1 or mine < 2 else max(1, math.floor(mine * part))
+        n = min(n, free)
+        if n <= 0:
+            rec["closing"] = max(rec.get("closing", 0.0), part)
+            return None
+        try:
+            self.api.market(rec["ticker"], -n, extended=session not in (None, "regular"))
+        except OrderUnclear as e:
+            rec["closing"] = max(rec.get("closing", 0.0), part)
+            self.record(f"{rec['sym']} sell reply unclear ({e}), checking next cycle")
+            return None
+        rec["qty"] = mine - n
+        rec["closing"] = 0.0
+        self.record(f"{rec['sym']} sold {n:g}")
+        if rec["qty"] <= 0:
+            self.close(rec, "sold")
+        else:
+            self.protect(rec)
+        return n
+
+    def protect(self, rec: dict) -> None:
+        try:
+            o = self.api.stop(rec["ticker"], -rec["qty"], rec["stop"])
+            rec["stop_id"] = o.get("id")
+        except (ApiError, OrderUnclear) as e:
+            self.record(f"{rec['sym']} stop order failed {e}")
+            self.notify(f"🤖⚠️ Trading 212: couldn't place the stop for {rec['sym']} ({short_error(e)}). "
+                        f"Set a stop at {fp(rec['stop'])} yourself.")
+
+    def close(self, rec: dict, why: str) -> None:
+        self.book["pos"].pop(rec["sym"], None)
+        self.record(f"{rec['sym']} closed: {why}")
+
+    # ── every scanner cycle ──────────────────────────────────────────────
+    def tick(self, session: str | None) -> None:
+        if not self.enabled or not self.book["pos"]:
+            return
+        try:
+            active = {o.get("id"): o for o in self.api.active_orders()}
+            for sym, rec in list(self.book["pos"].items()):
+                self.check(rec, active, session)
+            if self.flat_by_close and self.near_close():
+                for rec in list(self.book["pos"].values()):
+                    if rec["status"] == "filled" and rec["qty"] > 0:
+                        sold = self.sell(rec, 1.0, "regular")
+                        if sold:
+                            self.notify(f"🤖 Trading 212 ({self.label}): closing time, sold {sold:,.0f} {rec['sym']}")
+        except ApiError as e:
+            log.warning("Trading 212 check failed: %s", e)
+
+    def near_close(self) -> bool:
+        t = datetime.fromtimestamp(self.clock(), NY)
+        return t.weekday() < 5 and (15, 55) <= (t.hour, t.minute) < (16, 0)
+
+    def check(self, rec: dict, active: dict, session: str | None) -> None:
+        sym = rec["sym"]
+        total, _ = self.held_qty(rec["ticker"])
+        got = max(0.0, total - rec["before"])
+        if rec["status"] in ("pending", "unclear"):
+            still_open = rec.get("id") in active if rec.get("id") else any(
+                o.get("ticker") == rec["ticker"] and o.get("side", "BUY") == "BUY" for o in active.values())
+            if still_open and not rec.get("closing") and self.clock() - rec["ts"] > self.buy_timeout:
+                if rec.get("id"):
+                    self.api.cancel(rec["id"])
+                self.record(f"{sym} buy not filled in {self.buy_timeout / 60:.0f} min, cancelled")
+                still_open = False   # whatever part filled is handled below
+                total, _ = self.held_qty(rec["ticker"])
+                got = max(0.0, total - rec["before"])
+            if still_open:
+                return
+            if got <= 0:
+                if rec["status"] == "unclear" and rec["unclear"] < 2:
+                    rec["unclear"] += 1          # give an unclear order a couple of cycles to show up
+                    return
+                self.close(rec, "buy not filled")
+                if not rec.get("closing"):
+                    self.notify(f"🤖 Trading 212 ({self.label}): buy of {sym} wasn't filled, nothing bought")
+                return
+            rec["status"], rec["qty"] = "filled", min(got, rec["want"]) if rec["want"] else got
+            if rec.get("closing"):
+                self.sell(rec, 1.0, session)
+                self.notify(f"🤖 Trading 212 ({self.label}): {sym} part-filled after the exit signal, sold it")
+                return
+            self.protect(rec)
+            self.notify(f"🤖 Trading 212 ({self.label}): bought {rec['qty']:,.0f} {sym} · "
+                        f"stop {fp(rec['stop'])} placed")
+            return
+        # filled: did the stop fire, or did you sell by hand?
+        if got < rec["qty"]:
+            if got <= 0:
+                self.close(rec, "stop filled or sold outside the bot")
+                self.notify(f"🤖 Trading 212 ({self.label}): {sym} position is gone (stop hit or sold in the app)")
+                return
+            rec["qty"] = got
+        if rec.get("closing"):
+            self.sell(rec, rec["closing"], session)
+        elif not rec.get("stop_id") or rec["stop_id"] not in active:
+            rec["stop_id"] = None
+            self.protect(rec)
+
+
+def short_error(e: Exception) -> str:
+    text = getattr(e, "text", "") or str(e)
+    for key in ("clarification", "code", "message"):
+        if f'"{key}"' in text:
+            try:
+                import json
+                return str(json.loads(text).get(key))[:120]
+            except ValueError:
+                break
+    return text[:120]
+
+
+def yahoo_fx(cur: str) -> float | None:
+    """US dollars per one unit of the account currency, e.g. GBP → ~1.27."""
+    try:
+        r = requests.get(f"https://query1.finance.yahoo.com/v8/finance/chart/{cur}USD=X",
+                         params={"range": "1d", "interval": "5m"}, timeout=10,
+                         headers={"User-Agent": "Mozilla/5.0"})
+        meta = r.json()["chart"]["result"][0]["meta"]
+        rate = float(meta.get("regularMarketPrice") or 0)
+        return rate if rate > 0 else None
+    except Exception:  # noqa: BLE001
+        return None

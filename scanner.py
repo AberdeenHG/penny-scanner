@@ -57,6 +57,8 @@ from zoneinfo import ZoneInfo
 
 import requests
 
+from t212 import Trader
+
 NY = ZoneInfo("America/New_York")
 UK = ZoneInfo("Europe/London")
 log = logging.getLogger("scanner")
@@ -1882,6 +1884,8 @@ class Notifier:
                                          ("discord", cfg.discord_webhook), ("ntfy", cfg.ntfy_topic)) if ok]
         if not self.channels:
             log.warning("No alert channel configured — alerts will only be printed to the log.")
+        self.trader: Trader | None = None   # Trading 212 auto-trader, set by main() for scanning runs
+        self.state: State | None = None
 
     def head(self, a: Alert) -> str:
         sym = f": {a.symbol}" if a.symbol else ""
@@ -1910,6 +1914,12 @@ class Notifier:
             self.outbox.pop(0)
 
     def send(self, a: Alert) -> None:
+        if self.trader and self.trader.enabled and a.symbol:
+            try:   # place / close the Trading 212 order first, then say what happened in this alert
+                plan = ((self.state.d.get("trades") or {}).get(a.symbol)) if self.state else None
+                a.lines.extend(self.trader.on_alert(a, plan, session_at(time.time())))
+            except Exception:  # noqa: BLE001 — a trading problem must never stop the alerts
+                log.exception("Trading 212 step failed for %s", a.symbol)
         log.info("ALERT %s %s — %s | %s", a.kind, a.symbol, a.title, " | ".join(a.decision + a.lines))
         if "telegram" in self.channels:
             top = "".join(f"<b>{html.escape(x)}</b>\n" for x in a.decision) + ("\n" if a.decision else "")
@@ -3680,6 +3690,8 @@ def main(argv=None) -> int:
 
     state = State(Path(args.state))
     scanner = Scanner(cfg, http, state, notifier)
+    notifier.state = state
+    notifier.trader = Trader(state=state.d, notify=lambda text: notifier.send(Alert("INFO", "", text, [], [], 4)))
     if not scanner.load_universe():
         log.error("No stock universe available (Nasdaq screener unreachable and no cache).")
         state.save()
@@ -3708,6 +3720,8 @@ def main(argv=None) -> int:
                 loaded = started
                 scanner.load_universe()
             alerts = scanner.cycle()
+            if notifier.trader.enabled:
+                notifier.trader.tick(session)     # fills, stops, closing time
             log.info("Cycle done in %.0fs · %d alerts · %s", time.time() - started, len(alerts), scanner.health_line())
         except Exception:  # keep the loop alive; one bad response shouldn't kill the run
             log.exception("Cycle failed")
