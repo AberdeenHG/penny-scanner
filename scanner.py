@@ -3720,8 +3720,7 @@ def main(argv=None) -> int:
                 loaded = started
                 scanner.load_universe()
             alerts = scanner.cycle()
-            if notifier.trader.enabled:
-                notifier.trader.tick(session)     # fills, stops, closing time
+            notifier.trader.tick(session)         # fills, stops, closing time, portfolio guard
             log.info("Cycle done in %.0fs · %d alerts · %s", time.time() - started, len(alerts), scanner.health_line())
         except Exception:  # keep the loop alive; one bad response shouldn't kill the run
             log.exception("Cycle failed")

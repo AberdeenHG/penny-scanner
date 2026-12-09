@@ -262,5 +262,110 @@ class TestScannerHook(unittest.TestCase):
         n.send(S.Alert("BUY", "ABCD", "x", ["line"]))   # no exception
 
 
+class GuardApi(FakeApi):
+    """Your own holdings: positions carry price, pies and an open date."""
+    def __init__(self):
+        super().__init__()
+        self.pos = {"AUID_US_EQ": 1790.678, "ROCK_US_EQ": 600.0, "PIE_US_EQ": 10.0, "NEW_US_EQ": 50.0}
+        self.price = {"AUID_US_EQ": 0.51, "ROCK_US_EQ": 0.28, "PIE_US_EQ": 5.0, "NEW_US_EQ": 1.0}
+        self.pies = {"PIE_US_EQ": 10.0}
+        self.opened = {"NEW_US_EQ": "2026-12-09T10:00:00Z"}
+
+    def positions(self, ticker=None):
+        out = []
+        for t, q in self.pos.items():
+            if ticker and t != ticker or not q:
+                continue
+            reserved = sum(-o["quantity"] for o in self.orders.values() if o["ticker"] == t and o["quantity"] < 0)
+            out.append({"instrument": {"ticker": t}, "quantity": q, "quantityAvailableForTrading": q - reserved,
+                        "quantityInPies": self.pies.get(t, 0), "currentPrice": self.price[t],
+                        "createdAt": self.opened.get(t, "2026-11-01T10:00:00Z")})
+        return out
+
+
+class TestGuard(Base):
+    def make_guard(self, **env):
+        self.api = GuardApi()
+        self.now = [NOON]
+        self.notes = []
+        self.t = T.Trader(env={"T212_GUARD": "on", **env}, api=self.api, notify=self.notes.append, state={},
+                          fx_fetch=lambda cur: 1.25, clock=lambda: self.now[0])
+
+    def pass_(self, minutes=11):
+        self.now[0] += minutes * 60
+        self.t.tick("regular")
+
+    def test_guard_alone_does_not_trade(self):
+        self.make_guard()
+        self.assertFalse(self.t.enabled)
+        self.assertEqual(self.t.on_alert(alert("BUY", "BUY"), dict(PLAN), "regular"), [])
+
+    def test_places_trailing_stops_on_holdings(self):
+        self.make_guard()
+        self.t.tick("regular")
+        stops = {o["ticker"]: o for o in self.api.stops()}
+        self.assertEqual(set(stops), {"AUID_US_EQ", "ROCK_US_EQ"})     # not pie shares, not bought today
+        self.assertEqual((stops["AUID_US_EQ"]["quantity"], stops["AUID_US_EQ"]["price"]), (-1790.678, 0.4335))
+        self.assertIn("15% trailing stop placed on 2", self.notes[-1])
+
+    def test_stop_rises_with_new_high_never_falls(self):
+        self.make_guard()
+        self.t.tick("regular")
+        self.api.price["AUID_US_EQ"] = 0.60
+        self.pass_()
+        self.assertEqual({o["ticker"]: o["price"] for o in self.api.stops()}["AUID_US_EQ"], 0.51)
+        self.assertIn("stop raised", self.notes[-1])
+        self.api.price["AUID_US_EQ"] = 0.55
+        self.pass_()
+        self.assertEqual({o["ticker"]: o["price"] for o in self.api.stops()}["AUID_US_EQ"], 0.51)
+        self.assertEqual(len(self.api.stops()), 2)                     # old stops cancelled, no duplicates
+
+    def test_only_checks_every_10_minutes(self):
+        self.make_guard()
+        self.t.tick("regular")
+        n = len(self.api.calls)
+        self.api.price["AUID_US_EQ"] = 0.9
+        self.pass_(minutes=2)
+        self.assertEqual(len(self.api.calls), n)
+
+    def test_replaced_if_you_cancel_it(self):
+        self.make_guard()
+        self.t.tick("regular")
+        self.api.orders.clear()
+        self.pass_()
+        self.assertEqual(len(self.api.stops()), 2)
+
+    def test_skip_list(self):
+        self.make_guard(T212_GUARD_SKIP="auid")
+        self.t.tick("regular")
+        self.assertEqual({o["ticker"] for o in self.api.stops()}, {"ROCK_US_EQ"})
+
+    def test_reports_stop_sale(self):
+        self.make_guard()
+        self.t.tick("regular")
+        self.api.fill([o for o in self.api.stops() if o["ticker"] == "ROCK_US_EQ"][0]["id"])
+        self.pass_()
+        self.assertIn("ROCK sold by its stop", " ".join(self.notes))
+
+    def test_warn_mode_places_nothing(self):
+        self.make_guard(T212_GUARD="warn")
+        self.t.tick("regular")
+        self.api.price["ROCK_US_EQ"] = 0.20
+        self.pass_()
+        self.assertEqual(self.api.stops(), [])
+        self.assertIn("would sell: ROCK", self.notes[-1])
+
+    def test_bot_positions_left_alone(self):
+        self.make_guard(T212_ENABLED="on")
+        self.api.pos["ABCD_US_EQ"] = 0
+        self.api.price["ABCD_US_EQ"] = 0.40
+        self.t.on_alert(alert("BUY", "BUY"), dict(PLAN), "regular")
+        self.api.fill(1)
+        self.api.opened["ABCD_US_EQ"] = "2026-11-01T10:00:00Z"
+        self.t.tick("regular")
+        guard_tickers = [o["ticker"] for o in self.api.stops()]
+        self.assertEqual(guard_tickers.count("ABCD_US_EQ"), 1)          # only the bot's own stop
+
+
 if __name__ == "__main__":
     unittest.main()

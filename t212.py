@@ -27,6 +27,14 @@ Settings (GitHub → Settings → Secrets and variables → Actions)
              T212_BUY_TIMEOUT_MIN  cancel an unfilled buy after this many minutes (default 5)
              T212_FLAT_BY_CLOSE    on | off (default on)
 
+Portfolio guard (your own holdings, separate from the bot's trades)
+  T212_GUARD          off | warn | on (default off). on = keeps a trailing stop-sell on every holding;
+                      warn = only messages you when a holding falls through its stop level
+  T212_GUARD_PCT      how far below the highest price seen the stop sits (default 0.15 = 15%)
+  T212_GUARD_SKIP     tickers to leave alone, e.g. AUID,TSLA
+  The stop only ever moves UP (it follows new highs) and is re-placed if you cancel it. Shares in pies,
+  and positions opened today (e.g. the bot's own buys), are not touched. Run it in ONE scanner only.
+
 Safety: order requests are never retried (the API is not idempotent, a retry can buy twice);
 an unclear result is checked against your positions on the next cycle instead.
 """
@@ -174,7 +182,17 @@ class Trader:
         if self.enabled and not (key and secret) and api is None:
             log.warning("T212_ENABLED is on but T212_API_KEY / T212_API_SECRET are missing — auto-trading off")
             self.enabled = False
-        self.api = api or (Api(self.mode, key, secret) if self.enabled else None)
+        self.guard_mode = (env.get("T212_GUARD") or "off").strip().lower()
+        if self.guard_mode not in ("on", "warn"):
+            self.guard_mode = "off"
+        if self.guard_mode != "off" and not (key and secret) and api is None:
+            log.warning("T212_GUARD is set but T212_API_KEY / T212_API_SECRET are missing — guard off")
+            self.guard_mode = "off"
+        self.guard_pct = _num(env, "T212_GUARD_PCT", 0.15)
+        self.guard_every = _num(env, "T212_GUARD_EVERY_MIN", 10) * 60
+        self.guard_skip = {x.strip().upper().split("_")[0] for x in (env.get("T212_GUARD_SKIP") or "").split(",")
+                           if x.strip()}
+        self.api = api or (Api(self.mode, key, secret) if (self.enabled or self.guard_mode != "off") else None)
         self.per_trade = _num(env, "T212_PER_TRADE", 50)
         self.max_trades = int(_num(env, "T212_MAX_TRADES", 5))
         self.max_open = int(_num(env, "T212_MAX_OPEN", 3))
@@ -206,6 +224,7 @@ class Trader:
         book.setdefault("pos", {})
         book.setdefault("days", {})
         book.setdefault("log", [])
+        book.setdefault("guard", {})
 
     @property
     def book(self) -> dict:
@@ -411,6 +430,11 @@ class Trader:
 
     # ── every scanner cycle ──────────────────────────────────────────────
     def tick(self, session: str | None) -> None:
+        if self.guard_mode != "off":
+            try:
+                self.guard()
+            except ApiError as e:
+                log.warning("Portfolio guard check failed: %s", e)
         if not self.enabled or not self.book["pos"]:
             return
         try:
@@ -475,6 +499,77 @@ class Trader:
         elif not rec.get("stop_id") or rec["stop_id"] not in active:
             rec["stop_id"] = None
             self.protect(rec)
+
+    # ── portfolio guard: trailing stops on your own holdings ─────────────
+    def guard(self) -> None:
+        book = self.book
+        if self.clock() - book.get("guard_ts", 0) < self.guard_every:
+            return
+        book["guard_ts"] = self.clock()
+        g = book["guard"]
+        active = {o.get("id"): o for o in self.api.active_orders()}
+        bot = {r["ticker"] for r in book["pos"].values()}
+        today = self.today()
+        seen, placed, raised, warned = set(), [], [], []
+        for p in self.api.positions():
+            inst = p.get("instrument") or {}
+            t = inst.get("ticker") or ""
+            name = t.split("_")[0]
+            if not t or t in bot or name.upper() in self.guard_skip:
+                continue
+            price = float(p.get("currentPrice") or 0)
+            qty = float(p.get("quantity") or 0) - float(p.get("quantityInPies") or 0)
+            if price <= 0 or qty <= 0:
+                continue
+            opened = str(p.get("createdAt") or "")[:10]
+            if t not in g and opened == today:
+                continue                      # bought today (maybe by the bot): protected from tomorrow
+            seen.add(t)
+            rec = g.setdefault(t, {"high": price, "stop": 0.0, "id": None, "qty": 0.0, "warned": 0.0})
+            rec["high"] = max(rec["high"], price)
+            want = tick_round(rec["high"] * (1 - self.guard_pct))
+            if self.guard_mode == "warn":
+                if price <= want and rec.get("warned") != want:
+                    rec["warned"] = want
+                    warned.append(f"{name} {fp(price)} (stop level {fp(want)})")
+                rec["stop"] = want
+                continue
+            live = rec.get("id") in active
+            if live and want <= rec["stop"] * 1.02 and abs(rec["qty"] - qty) < 1e-6:
+                continue                      # stop in place, not worth moving yet
+            if price <= want:
+                continue                      # a stop above the price would sell at once; leave the live one
+            if live:
+                self.api.cancel(rec["id"])
+            free = 0.0
+            for _ in range(3):
+                _, free = self.held_qty(t)
+                if free >= qty - 1e-6:
+                    break
+                time.sleep(1.5)
+            n = min(qty, free)
+            if n <= 0:
+                continue                      # shares tied up in your own orders
+            try:
+                o = self.api.stop(t, -n, want)
+            except (ApiError, OrderUnclear) as e:
+                self.record(f"guard {name} stop failed {e}")
+                continue
+            first = not rec.get("id")
+            rec.update(id=o.get("id"), stop=want, qty=n)
+            (placed if first else raised).append(f"{name} {fp(want)}")
+        for t in [t for t in g if t not in seen]:
+            rec = g.pop(t)
+            if rec.get("id") and rec["id"] not in active and self.guard_mode == "on":
+                self.notify(f"🛡️ Guard: {t.split('_')[0]} sold by its stop at about {fp(rec['stop'])}")
+        pct = f"{self.guard_pct * 100:.0f}%"
+        if placed:
+            self.notify(f"🛡️ Guard ({self.label}): {pct} trailing stop placed on {len(placed)} holding(s): "
+                        + ", ".join(placed))
+        if raised:
+            self.notify(f"🛡️ Guard: stop raised (price made a new high) on " + ", ".join(raised))
+        if warned:
+            self.notify(f"🛡️⚠️ Guard (warn only): fell through the {pct} stop level, would sell: " + ", ".join(warned))
 
 
 def short_error(e: Exception) -> str:
