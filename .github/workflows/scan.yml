@@ -85,6 +85,10 @@ jobs:
       T212_SIGNALS: ${{ vars.T212_SIGNALS }}
       T212_LIVE_UNPROVEN: ${{ vars.T212_LIVE_UNPROVEN }}
       T212_EXTENDED: ${{ vars.T212_EXTENDED }}
+      # portfolio guard: trailing stops on your own holdings (this scanner only, never both)
+      T212_GUARD: ${{ vars.T212_GUARD }}
+      T212_GUARD_PCT: ${{ vars.T212_GUARD_PCT }}
+      T212_GUARD_SKIP: ${{ vars.T212_GUARD_SKIP }}
     steps:
       - uses: actions/checkout@v4
 
