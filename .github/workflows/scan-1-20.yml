@@ -73,6 +73,17 @@ jobs:
       EXIT_MIN_SIGNALS: ${{ vars.EXIT_MIN_SIGNALS }}
       EXIT_MIN_AGE_MIN: ${{ vars.EXIT_MIN_AGE_MIN }}
       MAX_EXIT_CHECKS: ${{ vars.MAX_EXIT_CHECKS }}
+      # Trading 212 auto-trading (see t212.py). OFF unless the T212_ENABLED variable is "on".
+      T212_API_KEY: ${{ secrets.T212_API_KEY }}
+      T212_API_SECRET: ${{ secrets.T212_API_SECRET }}
+      T212_ENABLED: ${{ vars.T212_ENABLED }}
+      T212_MODE: ${{ vars.T212_MODE }}
+      T212_PER_TRADE: ${{ vars.T212_PER_TRADE }}
+      T212_MAX_TRADES: ${{ vars.T212_MAX_TRADES }}
+      T212_MAX_OPEN: ${{ vars.T212_MAX_OPEN }}
+      T212_SIGNALS: ${{ vars.T212_SIGNALS }}
+      T212_LIVE_UNPROVEN: ${{ vars.T212_LIVE_UNPROVEN }}
+      T212_EXTENDED: ${{ vars.T212_EXTENDED }}
     steps:
       - uses: actions/checkout@v4
 
