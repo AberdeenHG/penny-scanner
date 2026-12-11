@@ -84,6 +84,8 @@ jobs:
       T212_SIGNALS: ${{ vars.T212_SIGNALS }}
       T212_LIVE_UNPROVEN: ${{ vars.T212_LIVE_UNPROVEN }}
       T212_EXTENDED: ${{ vars.T212_EXTENDED }}
+      T212_OVERNIGHT: ${{ vars.T212_OVERNIGHT }}
+      T212_OVERNIGHT_SIZE: ${{ vars.T212_OVERNIGHT_SIZE }}
     steps:
       - uses: actions/checkout@v4
 

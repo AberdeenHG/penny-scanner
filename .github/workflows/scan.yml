@@ -85,6 +85,8 @@ jobs:
       T212_SIGNALS: ${{ vars.T212_SIGNALS }}
       T212_LIVE_UNPROVEN: ${{ vars.T212_LIVE_UNPROVEN }}
       T212_EXTENDED: ${{ vars.T212_EXTENDED }}
+      T212_OVERNIGHT: ${{ vars.T212_OVERNIGHT }}
+      T212_OVERNIGHT_SIZE: ${{ vars.T212_OVERNIGHT_SIZE }}
       # portfolio guard: trailing stops on your own holdings (this scanner only, never both)
       T212_GUARD: ${{ vars.T212_GUARD }}
       T212_GUARD_PCT: ${{ vars.T212_GUARD_PCT }}
