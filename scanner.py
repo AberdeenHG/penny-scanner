@@ -3691,7 +3691,8 @@ def main(argv=None) -> int:
     state = State(Path(args.state))
     scanner = Scanner(cfg, http, state, notifier)
     notifier.state = state
-    notifier.trader = Trader(state=state.d, notify=lambda text: notifier.send(Alert("INFO", "", text, [], [], 4)))
+    notifier.trader = Trader(state=state.d, notify=lambda text: notifier.send(Alert("INFO", "", text, [], [], 4)),
+                             session_fn=session_at)
     if not scanner.load_universe():
         log.error("No stock universe available (Nasdaq screener unreachable and no cache).")
         state.save()
