@@ -985,6 +985,22 @@ def ask_range(text: str) -> tuple[float, float] | None:
     return None
 
 
+TRADES_RE = re.compile(r"\b(bought|sold|trades?|traded|trading today|positions?|p\s*&\s*l|pnl|profit|loss(es)?|"
+                       r"co-?trader|the bot|my bot|t212|trading 212)\b|\bdid (you|it|we|the bot|the co-?trader) "
+                       r"(buy|sell|trade)", re.I)
+
+
+def is_trades_question(text: str) -> bool:
+    """'what did the co-trader buy today?', 'trades', 'positions', 'p&l yesterday', 'did you buy ABCD'."""
+    return bool(TRADES_RE.search(text))
+
+
+def trades_day(text: str, now: float):
+    """The UK day a trades question is about: today, or yesterday when it says so."""
+    d = datetime.fromtimestamp(now, ZoneInfo("Europe/London")).date()
+    return d - timedelta(days=1) if re.search(r"\byesterday\b", text, re.I) else d
+
+
 def is_trend_question(text: str) -> bool:
     return bool(TREND_ASK.search(text or ""))
 
@@ -2597,7 +2613,13 @@ class Scanner:
                         "Ask what's trending: what's trending up? · top movers under $1 · what to buy 1-20",
                         "You get: the strongest up-trends right now, catalyst verdict, stop + target if entered",
                         "Early runners: could go 100% but still early? · early movers under $1 · next doubler 1-20",
-                        "list = today's confirmed-news list", clock_line(now)], [], 2)
+                        "list = today's confirmed-news list",
+                        "Co-trader: what did you buy today? · trades · positions · p&l yesterday · did you buy BFLR",
+                        clock_line(now)], [], 2)
+                elif is_trades_question(text) and self.notifier.trader and self.notifier.trader.api:
+                    tick = (explicit_tickers(text) or [None])[0]
+                    al = Alert("QUERY", "", "co-trader trades",
+                               self.notifier.trader.trades_report(trades_day(text, now), tick), [], 2)
                 else:
                     al = None
                     cands = explicit_tickers(text)

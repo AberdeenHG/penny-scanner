@@ -69,7 +69,9 @@ HOSTS = {"practice": "https://demo.trading212.com", "live": "https://live.tradin
 BUY_KINDS = ("BUY", "ENTRY", "PARABOLIC", "BLACKSWAN", "RUNNER")
 SELL_ALL_KINDS = ("STOP", "SELL", "EXIT")
 # seconds between calls, from the API docs (per account)
-MIN_GAP = {"positions": 1.1, "summary": 5.1, "instruments": 50.5, "limit": 2.1, "stop": 2.1, "order": 1.1}
+MIN_GAP = {"positions": 1.1, "summary": 5.1, "instruments": 50.5, "limit": 2.1, "stop": 2.1, "order": 1.1,
+           "history": 3.1}
+UK = ZoneInfo("Europe/London")
 
 
 def default_session(ts: float) -> str | None:
@@ -182,6 +184,18 @@ class Api:
     def positions(self, ticker: str | None = None) -> list:
         return self.get("/api/v0/equity/positions", "positions", {"ticker": ticker} if ticker else None) or []
 
+    def history_orders(self, pages: int = 4) -> list:
+        """Filled and cancelled orders, newest first (needs the key's History - Orders permission)."""
+        out, path, params = [], "/api/v0/equity/history/orders", {"limit": 50}
+        for _ in range(pages):
+            data = self.get(path, "history", params) or {}
+            out += data.get("items") or []
+            nxt = data.get("nextPagePath")
+            if not nxt:
+                break
+            path, params = nxt, None
+        return out
+
     def active_orders(self) -> list:
         return self.get("/api/v0/equity/orders", "order") or []
 
@@ -274,6 +288,15 @@ class Trader:
         book.setdefault("log", [])
         book.setdefault("guard", {})
         book.setdefault("sec_seen", {})
+
+    def journal(self, what: str, sym: str, qty: float, price: float | None, session: str | None,
+                entry: float | None = None) -> None:
+        """The bot's own trade diary (kept 7 days) for 'what did the co-trader buy today?'."""
+        j = self.book.setdefault("journal", [])
+        j.append({"t": self.clock(), "what": what, "sym": sym, "qty": qty, "price": price, "session": session,
+                  "entry": entry})
+        cut = self.clock() - 7 * 86400
+        self.book["journal"] = [e for e in j if e["t"] >= cut][-300:]
 
     @property
     def book(self) -> dict:
@@ -420,6 +443,7 @@ class Trader:
         for d in [d for d in days if d != self.today()]:
             days.pop(d)
         self.record(f"{sym} {how}")
+        self.journal("buy sent", sym, qty, price, session)
         return [f"{pre} {how} (~{qty * limit / rate:,.0f} {self.currency}) · stop {fp(rec['stop'])} goes in once filled"]
 
     def exit(self, sym: str, part: float, why: str, plan: dict | None, session: str | None) -> list[str]:
@@ -475,6 +499,8 @@ class Trader:
         rec["qty"] = mine - n
         rec["closing"] = 0.0
         self.record(f"{rec['sym']} sold {n:g}")
+        self.journal("sold", rec["sym"], n, float(self.position(rec["ticker"]).get("currentPrice") or 0) or None,
+                     session, entry=rec.get("entry"))
         if rec["qty"] <= 0:
             self.close(rec, "sold")
         else:
@@ -565,6 +591,7 @@ class Trader:
                 self.notify(f"🤖 Trading 212 ({self.label}): {sym} part-filled after the exit signal, sold it")
                 return
             self.protect(rec)
+            self.journal("bought", sym, rec["qty"], rec.get("entry"), rec.get("session"))
             self.notify(f"🤖 Trading 212 ({self.label}): bought {rec['qty']:,.0f} {sym} · "
                         f"stop {fp(rec['stop'])} placed")
             return
@@ -608,6 +635,102 @@ class Trader:
         elif sold is None:
             self.notify(f"🤖⚠️ Trading 212: early exit on {rec['sym']} ({why}) couldn't sell yet, retrying")
         return True
+
+    # ── "what did the co-trader buy today?" ───────────────────────────────
+    def trades_report(self, day=None, sym: str | None = None) -> list[str]:
+        """Lines answering a Telegram question about the co-trader's trades on one UK day (default today).
+        Uses Trading 212's order history (every order the API placed, from both scanners, with real
+        profit/loss); falls back to this scanner's own diary when the key lacks History - Orders."""
+        if not self.api:
+            return ["Trading 212 isn't connected (T212_ENABLED is off)."]
+        day = day or datetime.fromtimestamp(self.clock(), UK).date()
+        label = "today" if day == datetime.fromtimestamp(self.clock(), UK).date() else day.strftime("%a %d %b")
+        sym = sym.upper() if sym else None
+        lines = [f"🤖 Co-trader {label}" + (f" · {sym}" if sym else "") + f" ({self.label})"]
+        try:
+            items = self.api.history_orders()
+            lines += self._from_history(items, day, sym)
+        except ApiError as e:
+            if e.status not in (401, 403):
+                raise
+            lines += self._from_journal(day, sym)
+            lines.append("ℹ️ Only this scanner's trades shown. For both scanners with real profit/loss, give the "
+                         "Trading 212 API key the 'History - Orders' permission.")
+        lines += self._open_lines(sym)
+        lines.append(f"Limits: {self.book['days'].get(self.today(), 0)}/{self.max_trades} buys today on this scanner "
+                     f"· £{self.per_trade:.0f} a trade · signals {','.join(sorted(self.signals)) or 'none'}")
+        return lines
+
+    def _from_history(self, items: list, day, sym: str | None) -> list[str]:
+        bot, mine = {}, 0
+        for it in items:
+            o, f = it.get("order") or {}, it.get("fill") or {}
+            if o.get("status") != "FILLED" or not f:
+                continue
+            try:
+                when = datetime.fromisoformat(str(f.get("filledAt") or o.get("createdAt")).replace("Z", "+00:00"))
+            except ValueError:
+                continue
+            if when.astimezone(UK).date() != day:
+                continue
+            name = (o.get("ticker") or (o.get("instrument") or {}).get("ticker") or "").split("_")[0]
+            if sym and name != sym:
+                continue
+            if o.get("initiatedFrom") != "API":
+                mine += 1
+                continue
+            b = bot.setdefault(name, {"buy": [0.0, 0.0], "sell": [0.0, 0.0], "pl": 0.0, "first": when})
+            side = "buy" if o.get("side") == "BUY" else "sell"
+            q, px = abs(float(f.get("quantity") or 0)), float(f.get("price") or 0)
+            b[side][0] += q
+            b[side][1] += q * px
+            b["pl"] += float((f.get("walletImpact") or {}).get("realisedProfitLoss") or 0)
+            b["first"] = min(b["first"], when)
+        if not bot:
+            out = ["No trades by the co-trader" + (f" in {sym}" if sym else "") + "."]
+        else:
+            out, total = [], 0.0
+            for name, b in sorted(bot.items(), key=lambda kv: kv[1]["first"]):
+                part = []
+                if b["buy"][0]:
+                    part.append(f"bought {b['buy'][0]:,.0f} at {fp(b['buy'][1] / b['buy'][0])}")
+                if b["sell"][0]:
+                    part.append(f"sold {b['sell'][0]:,.0f} at {fp(b['sell'][1] / b['sell'][0])}")
+                pl = f" · {'+' if b['pl'] >= 0 else '−'}£{abs(b['pl']):.2f}" if b["sell"][0] else ""
+                out.append(f"• {name} {b['first'].astimezone(UK):%H:%M}: " + ", ".join(part) + pl)
+                total += b["pl"]
+            n = sum(1 for b in bot.values() if b["sell"][0])
+            if n:
+                out.append(f"Realised: {'+' if total >= 0 else '−'}£{abs(total):.2f} on {n} closed stock(s)")
+        if mine:
+            out.append(f"(+ {mine} trade(s) you placed yourself, not counted)")
+        return out
+
+    def _from_journal(self, day, sym: str | None) -> list[str]:
+        out = []
+        for e in self.book.get("journal") or []:
+            when = datetime.fromtimestamp(e["t"], UK)
+            if when.date() != day or (sym and e["sym"] != sym) or e["what"] == "buy sent":
+                continue
+            px = f" at about {fp(e['price'])}" if e.get("price") else ""
+            pl = ""
+            if e["what"] == "sold" and e.get("price") and e.get("entry"):
+                pl = f" ({(e['price'] / e['entry'] - 1) * 100:+.1f}%)"
+            out.append(f"• {e['sym']} {when:%H:%M}: {e['what']} {e['qty']:,.0f}{px}{pl}")
+        return out or ["No trades by the co-trader" + (f" in {sym}" if sym else "") + " (this scanner)."]
+
+    def _open_lines(self, sym: str | None) -> list[str]:
+        out = []
+        for rec in self.book["pos"].values():
+            if sym and rec["sym"] != sym:
+                continue
+            if rec["status"] != "filled":
+                out.append(f"⏳ {rec['sym']}: buy of {rec['want']:,.0f} waiting to fill")
+                continue
+            price = float(self.position(rec["ticker"]).get("currentPrice") or 0)
+            chg = f" now {fp(price)} ({(price / rec['entry'] - 1) * 100:+.1f}%)" if price and rec.get("entry") else ""
+            out.append(f"📌 Open: {rec['sym']} {rec['qty']:,.0f} from {fp(rec.get('entry'))}{chg} · stop {fp(rec['stop'])}")
+        return out
 
     # ── SEC watch: new filings on what you and the bot hold ──────────────
     # (tightened stop under the current price, does the bot sell its shares)
