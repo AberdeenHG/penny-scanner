@@ -58,7 +58,7 @@ import logging
 import math
 import os
 import time
-from datetime import datetime
+from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
 import requests
@@ -203,7 +203,8 @@ class Api:
 
 class Trader:
     def __init__(self, env=None, api: Api | None = None, notify=None, state: dict | None = None,
-                 fx_fetch=None, clock=time.time, session_fn=None) -> None:
+                 fx_fetch=None, clock=time.time, session_fn=None, filings_fn=None, risk_fn=None,
+                 classify_fn=None) -> None:
         env = os.environ if env is None else env
         self.enabled = _on(env, "T212_ENABLED")
         self.mode = "live" if (env.get("T212_MODE") or "").strip().lower() == "live" else "practice"
@@ -248,6 +249,11 @@ class Trader:
         self.fx_fetch = fx_fetch or yahoo_fx
         self.clock = clock
         self.session_fn = session_fn or default_session   # the scanner passes its own (holidays, half-days)
+        # SEC watch (the scanner passes these): a ticker's filing history, its pump-risk flags before a buy,
+        # and how to grade one filing
+        self.filings_fn, self.risk_fn, self.classify_fn = filings_fn, risk_fn, classify_fn
+        self.sec_every = _num(env, "T212_SEC_EVERY_MIN", 30) * 60
+        self.sec_watch_on = _on(env, "T212_SEC_WATCH", "on")
         self.state: dict = {}
         self.attach(state if state is not None else {})
         self.tickers: dict[str, dict] | None = None
@@ -267,6 +273,7 @@ class Trader:
         book.setdefault("days", {})
         book.setdefault("log", [])
         book.setdefault("guard", {})
+        book.setdefault("sec_seen", {})
 
     @property
     def book(self) -> dict:
@@ -370,6 +377,14 @@ class Trader:
         inst = self.ticker_for(sym)
         if not inst:
             return [f"{pre} {sym} isn't available on Trading 212, skipped"]
+        if self.risk_fn:
+            try:
+                flags = self.risk_fn(sym)
+            except Exception as e:  # noqa: BLE001 — a lookup problem must not block the alert
+                log.warning("SEC check for %s failed: %s", sym, e)
+                flags = None
+            if flags:
+                return [f"{pre} skipped, SEC pump-risk: " + "; ".join(flags)]
         rate = self.usd_per_unit()
         if not rate:
             return [f"{pre} couldn't get the exchange rate, not buying"]
@@ -481,6 +496,11 @@ class Trader:
 
     # ── every scanner cycle ──────────────────────────────────────────────
     def tick(self, session: str | None) -> None:
+        if self.sec_watch_on and self.filings_fn and self.classify_fn and (self.enabled or self.guard_mode != "off"):
+            try:
+                self.sec_watch(session)
+            except Exception as e:  # noqa: BLE001 — never let the SEC side stop trading checks
+                log.warning("SEC watch failed: %s", e)
         if self.guard_mode != "off":
             try:
                 self.guard()
@@ -589,6 +609,97 @@ class Trader:
             self.notify(f"🤖⚠️ Trading 212: early exit on {rec['sym']} ({why}) couldn't sell yet, retrying")
         return True
 
+    # ── SEC watch: new filings on what you and the bot hold ──────────────
+    # (tightened stop under the current price, does the bot sell its shares)
+    SEC_ACTIONS = {"blackswan": (0.03, True), "dilution": (0.07, True), "bearish": (0.10, False)}
+
+    def sec_watch(self, session: str | None) -> None:
+        book = self.book
+        if self.clock() - book.get("sec_ts", 0) < self.sec_every:
+            return
+        book["sec_ts"] = self.clock()
+        held = {}                                   # symbol → ticker
+        for rec in book["pos"].values():
+            held[rec["sym"]] = rec["ticker"]
+        if self.guard_mode != "off":
+            for t in book["guard"]:
+                held.setdefault(t.split("_")[0], t)
+            if not book["guard"]:
+                for p in self.api.positions():
+                    t = (p.get("instrument") or {}).get("ticker") or ""
+                    if t:
+                        held.setdefault(t.split("_")[0], t)
+        today = datetime.fromtimestamp(self.clock(), NY).date()
+        seen = book["sec_seen"]
+        for sym, ticker in held.items():
+            if sym.upper() in self.guard_skip and sym not in book["pos"]:
+                continue
+            filings = self.filings_fn(sym)
+            if not filings:
+                continue
+            first = sym not in seen
+            done = set(seen.get(sym) or [])
+            for f in filings[:15]:
+                acc = f.get("acc") or f"{f.get('form')}|{f.get('date')}"
+                if acc in done:
+                    continue
+                done.add(acc)
+                try:
+                    age = (today - date.fromisoformat(f.get("date") or "")).days
+                except ValueError:
+                    continue
+                if age > (1 if first else 3):
+                    continue                        # old news, already in the price
+                grade = self.classify_fn(f)
+                if grade:
+                    self.sec_act(sym, ticker, f, grade, session)
+            seen[sym] = list(done)[-40:]
+
+    def sec_act(self, sym: str, ticker: str, f: dict, grade: tuple, session: str | None) -> None:
+        kind, weight, label = grade
+        what = f"{f.get('form')} filed {f.get('date')}: {label}" + (f" — {f['title']}" if f.get("title") else "")
+        if kind == "bullish":
+            self.notify(f"📰 SEC: {sym}, which you hold, {what}")
+            return
+        level = ("blackswan" if kind == "blackswan" else
+                 "dilution" if weight >= 3 else "bearish")
+        pct, sell_bot = self.SEC_ACTIONS[level]
+        done = []
+        rec = self.book["pos"].get(sym)
+        if rec and self.enabled:
+            if sell_bot and rec["status"] == "filled" and rec["qty"] > 0:
+                sold = self.sell(rec, 1.0, session)
+                done.append(f"bot sold its {sold:,.0f} shares" if sold else "bot is selling its shares")
+            elif sell_bot:
+                if rec.get("id"):
+                    self.api.cancel(rec["id"])
+                rec["closing"] = 1.0
+                done.append("bot cancelled its buy")
+            else:
+                price = float(self.position(ticker).get("currentPrice") or 0)
+                if price > 0:
+                    rec["stop"] = max(rec["stop"], tick_round(price * (1 - pct)))
+                    if rec.get("stop_id"):
+                        self.api.cancel(rec["stop_id"])
+                        rec["stop_id"] = None
+                    done.append(f"bot stop tightened to {fp(rec['stop'])}")
+        g = self.book["guard"].get(ticker)
+        if self.guard_mode != "off":
+            p = self.position(ticker)
+            price = float(p.get("currentPrice") or 0)
+            if price > 0 and (g is not None or p):
+                g = self.book["guard"].setdefault(ticker, {"high": price, "stop": 0.0, "id": None, "qty": 0.0,
+                                                           "warned": 0.0})
+                g["floor"] = max(g.get("floor", 0), tick_round(price * (1 - pct)))
+                g["stop"] = 0.0                     # force the guard to re-place it now
+                self.book["guard_ts"] = 0
+                done.append(f"your stop tightened to {fp(g['floor'])} ({pct * 100:.0f}% under {fp(price)})"
+                            if self.guard_mode == "on" else
+                            f"consider a stop around {fp(g['floor'])}")
+        icon = "🚨" if level == "blackswan" else "⚠️"
+        self.record(f"SEC {sym} {level}: {what}")
+        self.notify(f"{icon} SEC: {sym} {what}" + ("\n→ " + " · ".join(done) if done else ""))
+
     # ── portfolio guard: trailing stops on your own holdings ─────────────
     def guard(self) -> None:
         book = self.book
@@ -616,7 +727,7 @@ class Trader:
             seen.add(t)
             rec = g.setdefault(t, {"high": price, "stop": 0.0, "id": None, "qty": 0.0, "warned": 0.0})
             rec["high"] = max(rec["high"], price)
-            want = tick_round(rec["high"] * (1 - self.guard_pct))
+            want = tick_round(max(rec["high"] * (1 - self.guard_pct), rec.get("floor", 0)))
             if self.guard_mode == "warn":
                 if price <= want and rec.get("warned") != want:
                     rec["warned"] = want

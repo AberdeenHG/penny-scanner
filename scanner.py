@@ -812,6 +812,28 @@ def pump_flags(filings: list[dict] | None, splits: list[dict], today: date) -> l
     return flags
 
 
+def classify_filing(f: dict) -> tuple[str, int, str] | None:
+    """(kind, weight, label) for one filing from a company's history, or None when it is routine.
+    kind: blackswan | bearish | bullish | neutral. Used by the Trading 212 bot's SEC watch."""
+    form = (f.get("form") or "").upper().strip()
+    parts = []
+    if form.startswith(DILUTION_FORMS) or SALE_TEXT.search(f.get("title") or ""):
+        parts.append(("bearish", 3, "Share sale / offering (dilution)"))
+    for prefix, spec in SEC_FORMS.items():
+        if form.startswith(prefix):
+            parts.append(spec)
+    if form.startswith(("8-K", "6-K")):
+        for item in re.findall(r"\d\.\d\d", f.get("items") or ""):
+            if item in SEC_ITEMS:
+                parts.append(SEC_ITEMS[item])
+        if re.search(r"reverse (stock )?split", f.get("title") or "", re.I):
+            parts.append(("bearish", 2, "Reverse split"))
+    parts = [p for p in parts if p[0] != "neutral"]
+    if not parts:
+        return None
+    return max(parts, key=lambda p: (_KIND_RANK[p[0]], p[1]))
+
+
 def fetch_cik(http: Http, sym: str, ua: str) -> str | None:
     """SEC company number for any ticker, from EDGAR's company search (also finds renamed companies:
     BFLR = FingerMotion / FNGR, 7 Dec 2026). Used when the stock is outside the scanner's own list."""
@@ -1627,8 +1649,15 @@ SEC_FORMS = {
     "424B": ("bearish", 3, "Offering prospectus (dilution)"), "SC 13D": ("bullish", 2, "5%+ activist stake"),
     "SCHEDULE 13D": ("bullish", 2, "5%+ activist stake"), "425": ("bullish", 3, "Merger communication"),
     "SC TO-T": ("bullish", 4, "Tender offer"),
+    "S-3": ("bearish", 3, "Shelf registration (lets it sell shares)"), "F-1": ("bearish", 3, "Share registration (dilution)"),
+    "F-3": ("bearish", 3, "Shelf registration (lets it sell shares)"),
+    "NT 10-K": ("bearish", 2, "Late annual report"), "NT 10-Q": ("bearish", 2, "Late quarterly report"),
+    "NT 20-F": ("bearish", 2, "Late annual report"),
+    "15-12": ("blackswan", 4, "Deregistration (going dark)"), "15-15": ("blackswan", 4, "Deregistration (going dark)"),
+    "25-NSE": ("bearish", 3, "Exchange delisting"),
 }
-SEC_FEEDS = ["8-K", "6-K", "S-1", "424B", "SC 13D", "SCHEDULE 13D", "425", "SC TO-T"]
+SEC_FEEDS = ["8-K", "6-K", "S-1", "424B", "SC 13D", "SCHEDULE 13D", "425", "SC TO-T",
+             "S-3", "F-1", "F-3", "NT 10-K", "NT 10-Q", "15-12G", "15-12B", "25-NSE"]
 SEC_TITLE_RE = re.compile(r"^(?P<form>.+?) - (?P<name>.+) \((?P<cik>\d{10})\) \((?P<role>[^)]+)\)\s*$")
 
 
@@ -2170,6 +2199,18 @@ class Scanner:
         if sym not in extra:
             extra[sym] = fetch_cik(self.http, sym, self.cfg.sec_ua)
         return extra[sym]
+
+    def filings_any(self, sym: str) -> list[dict] | None:
+        """Filing history for any ticker (also ones outside the scanner's price range, e.g. your holdings)."""
+        if not self.cik_for(sym, lookup=True):
+            return None
+        return self.filings_for(sym, time.time())
+
+    def buy_risk(self, sym: str) -> list[str] | None:
+        """Pump-and-dump warning signs before the bot buys: share sale in 30 days, reverse split in 60.
+        None when the SEC history can't be read."""
+        now = time.time()
+        return pump_flags(self.filings_any(sym), self.daily_stats(sym, now).get("splits") or [], trade_day(now))
 
     def filings_for(self, sym: str, now: float) -> list[dict] | None:
         """The company's SEC filings (newest first, cached for the trading day); 6-K / 8-K from the last
@@ -3692,7 +3733,8 @@ def main(argv=None) -> int:
     scanner = Scanner(cfg, http, state, notifier)
     notifier.state = state
     notifier.trader = Trader(state=state.d, notify=lambda text: notifier.send(Alert("INFO", "", text, [], [], 4)),
-                             session_fn=session_at)
+                             session_fn=session_at, filings_fn=scanner.filings_any, risk_fn=scanner.buy_risk,
+                             classify_fn=classify_filing)
     if not scanner.load_universe():
         log.error("No stock universe available (Nasdaq screener unreachable and no cache).")
         state.save()
