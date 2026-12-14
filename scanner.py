@@ -990,6 +990,19 @@ TRADES_RE = re.compile(r"\b(bought|sold|trades?|traded|trading today|positions?|
                        r"(buy|sell|trade)", re.I)
 
 
+CLOSE_RE = re.compile(r"^/?(?:close|sell|exit|dump)\s+(half\s+)?(?:of\s+)?(?:my\s+)?\$?([A-Za-z]{1,5})(\s+half)?\s*[.!]?$",
+                      re.I)
+YES_RE = re.compile(r"^(yes|y|yes close|yes sell|confirm|do it)\s*[.!]?$", re.I)
+
+
+def close_command(text: str):
+    """'close FFAI' → ('FFAI', 1.0); 'sell half FFAI' / 'sell FFAI half' → ('FFAI', 0.5); else None."""
+    m = CLOSE_RE.match((text or "").strip())
+    if not m or m.group(2).lower() in ("all", "it", "them", "now", "out", "my"):
+        return None
+    return m.group(2).upper(), 0.5 if (m.group(1) or m.group(3)) else 1.0
+
+
 def is_trades_question(text: str) -> bool:
     """'what did the co-trader buy today?', 'trades', 'positions', 'p&l yesterday', 'did you buy ABCD'."""
     return bool(TRADES_RE.search(text))
@@ -2581,6 +2594,34 @@ class Scanner:
         al.decision = [f"{verdict} · {sym} {pct(q['pct'])} at {fp(q['price'])}", f"Catalyst: {ex['summary']}"]
         return al
 
+    def close_by_hand(self, text: str, now: float) -> "Alert":
+        """'close FFAI' asks first; 'yes' within 5 minutes sells your shares (and the bot's) at market."""
+        tr = self.notifier.trader
+        cmd = close_command(text)
+        if cmd:
+            sym, part = cmd
+            if not tr.close_mine_on:
+                return Alert("QUERY", sym, "close", ["Selling your holdings is switched off (T212_CLOSE_MINE=off)."], [], 2)
+            got = tr.mine(sym)
+            bot = (tr.book["pos"].get(sym) or {}).get("qty") or 0
+            if not got and not bot:
+                return Alert("QUERY", sym, "close", [f"You don't hold {sym} outside pies on Trading 212."], [], 2)
+            qty = (got[1] if got else 0) * (0.5 if part < 1 else 1) + bot * part
+            px = f" (~${qty * got[3]:,.0f} at {fp(got[3])})" if got and got[3] else ""
+            self.state.d["close_ask"] = {"sym": sym, "part": part, "t": now}
+            return Alert("QUERY", sym, "confirm sell", [
+                f"Sell {'half of ' if part < 1 else ''}your {sym}: about {qty:g} shares at market{px}?",
+                "Reply YES within 5 minutes to sell. Anything else cancels."], [], 2)
+        ask = self.state.d.pop("close_ask", None)
+        if not ask or now - ask["t"] > 300:
+            return Alert("QUERY", "", "nothing to confirm", ["No sell waiting for a YES (they expire after 5 min)."], [], 2)
+        sym, part, session = ask["sym"], ask["part"], session_at(now)
+        lines = []
+        if tr.enabled:
+            lines += tr.exit(sym, part, "your request", (self.state.d.get("trades") or {}).get(sym), session)
+        lines += tr.close_mine(sym, part, "your request", session)
+        return Alert("QUERY", sym, "sold on request", lines or [f"Nothing of {sym} to sell."], [], 2)
+
     def poll_commands(self, now: float) -> int:
         """Answer messages sent to the bot from YOUR chat only: a ticker ('BFLR', 'why BFLR', '$BFLR?'),
         a general question ('what's trending up?', 'top movers under $1', 'what to buy 1-20'), 'list'
@@ -2603,6 +2644,8 @@ class Scanner:
                 continue                                   # old chat history: don't answer hours later
             note = [f"(asked {age_str(late)}, answered now)"] if late > 300 else []
             word = text.lower().lstrip("/")
+            if not (close_command(text) or YES_RE.match(text)):
+                self.state.d.pop("close_ask", None)       # any other message cancels a sell waiting for YES
             try:
                 if word in ("list", "news", "today"):
                     al = self.news_list(now)
@@ -2615,7 +2658,10 @@ class Scanner:
                         "Early runners: could go 100% but still early? · early movers under $1 · next doubler 1-20",
                         "list = today's confirmed-news list",
                         "Co-trader: what did you buy today? · trades · positions · p&l yesterday · did you buy BFLR",
+                        "Sell one of your holdings now: close FFAI · sell half FFAI (asks you to reply YES)",
                         clock_line(now)], [], 2)
+                elif (close_command(text) or YES_RE.match(text)) and self.notifier.trader and self.notifier.trader.api:
+                    al = self.close_by_hand(text, now)
                 elif is_trades_question(text) and self.notifier.trader and self.notifier.trader.api:
                     tick = (explicit_tickers(text) or [None])[0]
                     al = Alert("QUERY", "", "co-trader trades",

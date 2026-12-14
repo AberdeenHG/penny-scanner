@@ -15,7 +15,18 @@ What it does
   pre/after-hours → market buy with extendedHours (T212_EXTENDED=on); overnight too (T212_OVERNIGHT=on)
   15:55 ET       → sells anything bought before the close (T212_FLAT_BY_CLOSE=on), the plans are intraday
   19:55 ET       → sells anything bought after-hours (half-days: 5 min before each session ends)
-It only ever sells shares it bought itself, never your other holdings.
+
+Your own holdings (T212_CLOSE_MINE=on, the default; off = the bot never sells your shares)
+  SELL/STOP/EXIT alert on a stock you hold → market-sells your shares too (TAKE PROFIT → half)
+  SEC black-swan / dilution filing on a stock you hold → sells your shares
+  Telegram 'close ABCD' / 'sell half ABCD' → asks you to reply YES, then sells
+  Peak watch (with T212_GUARD=on, every T212_WATCH_EVERY_MIN, default 3), from each stock's own
+  recent high, never from what you paid:
+    peak passed → it ran T212_PEAK_RUN (20%) off its low to a high, is now T212_PEAK_DROP (7%) under
+                  that high and fell 3 checks in a row → sell all
+    slide       → T212_SLIDE (12%) under its high of the last 2 days, T212_SLIDE_FALLS (4) lower prices
+                  in a row and no new high for 30 min → sell all
+  Shares in pies and tickers in T212_GUARD_SKIP are never sold. Only during US trading sessions.
 
 Settings (GitHub → Settings → Secrets and variables → Actions)
   secrets:   T212_API_KEY, T212_API_SECRET
@@ -258,6 +269,14 @@ class Trader:
         if self.guard_mode != "off" and not (key and secret) and api is None:
             log.warning("T212_GUARD is set but T212_API_KEY / T212_API_SECRET are missing — guard off")
             self.guard_mode = "off"
+        self.close_mine_on = _on(env, "T212_CLOSE_MINE", "on")
+        self.watch_every = _num(env, "T212_WATCH_EVERY_MIN", 3) * 60
+        self.peak_run = _num(env, "T212_PEAK_RUN", 0.20)
+        self.peak_drop = _num(env, "T212_PEAK_DROP", 0.07)
+        self.peak_falls = max(2, int(_num(env, "T212_PEAK_FALLS", 3)))
+        self.slide = _num(env, "T212_SLIDE", 0.12)
+        self.slide_falls = max(2, int(_num(env, "T212_SLIDE_FALLS", 4)))
+        self.slide_calm = _num(env, "T212_SLIDE_NO_HIGH_MIN", 30) * 60
         self.guard_pct = _num(env, "T212_GUARD_PCT", 0.15)
         self.guard_every = _num(env, "T212_GUARD_EVERY_MIN", 10) * 60
         self.guard_skip = {x.strip().upper().split("_")[0] for x in (env.get("T212_GUARD_SKIP") or "").split(",")
@@ -314,6 +333,7 @@ class Trader:
         book.setdefault("log", [])
         book.setdefault("guard", {})
         book.setdefault("sec_seen", {})
+        book.setdefault("watch", {})
 
     def journal(self, what: str, sym: str, qty: float, price: float | None, session: str | None,
                 entry: float | None = None) -> None:
@@ -380,11 +400,15 @@ class Trader:
         if not self.enabled or not al.symbol or al.symbol == "TEST":
             return []
         try:
-            if al.kind in SELL_ALL_KINDS:
-                return self.exit(al.symbol, 1.0, al.kind.lower(), plan, session)
-            if al.kind == "TRIM":
-                part = 0.75 if (plan or {}).get("t2_hit") else 0.5
-                return self.exit(al.symbol, part, "take profit", plan, session)
+            if al.kind in SELL_ALL_KINDS or al.kind == "TRIM":
+                rec = self.book["pos"].get(al.symbol)
+                cap = float(rec.get("before") or 0) if rec else None   # yours = what you held before the bot
+                if al.kind == "TRIM":
+                    part = 0.75 if (plan or {}).get("t2_hit") else 0.5
+                    lines = self.exit(al.symbol, part, "take profit", plan, session)
+                    return lines + self.close_mine(al.symbol, 0.5, "take-profit alert", session, cap=cap)
+                lines = self.exit(al.symbol, 1.0, al.kind.lower(), plan, session)
+                return lines + self.close_mine(al.symbol, 1.0, f"{al.kind.lower()} alert", session, cap=cap)
             if al.kind in BUY_KINDS:
                 return self.enter(al, plan, session)
         except ApiError as e:
@@ -553,6 +577,11 @@ class Trader:
                 self.sec_watch(session)
             except Exception as e:  # noqa: BLE001 — never let the SEC side stop trading checks
                 log.warning("SEC watch failed: %s", e)
+        if self.guard_mode == "on" and self.close_mine_on:
+            try:
+                self.watch_mine(session)
+            except ApiError as e:
+                log.warning("Peak watch failed: %s", e)
         if self.guard_mode != "off":
             try:
                 self.guard()
@@ -832,8 +861,13 @@ class Trader:
                         self.api.cancel(rec["stop_id"])
                         rec["stop_id"] = None
                     done.append(f"bot stop tightened to {fp(rec['stop'])}")
+        sold_mine = []
+        if sell_bot and self.close_mine_on:
+            sold_mine = self.close_mine(sym, 1.0, f"SEC {level}", session, ticker=ticker,
+                                        cap=float(rec.get("before") or 0) if rec else None)
+            done += sold_mine
         g = self.book["guard"].get(ticker)
-        if self.guard_mode != "off":
+        if self.guard_mode != "off" and not any("sold" in x for x in sold_mine):
             p = self.position(ticker)
             price = float(p.get("currentPrice") or 0)
             if price > 0 and (g is not None or p):
@@ -848,6 +882,128 @@ class Trader:
         icon = "🚨" if level == "blackswan" else "⚠️"
         self.record(f"SEC {sym} {level}: {what}")
         self.notify(f"{icon} SEC: {sym} {what}" + ("\n→ " + " · ".join(done) if done else ""))
+
+    # ── your own holdings: sell on alerts, bad filings, peaks and slides ─
+    def mine(self, sym: str, ticker: str | None = None) -> tuple[str, float, float, float] | None:
+        """(ticker, your shares the bot may sell, shares free now, price) for a stock you hold, else None.
+        Leaves out shares in pies and the bot's own shares."""
+        sym = sym.upper()
+        for p in self.api.positions(ticker) if ticker else self.api.positions():
+            t = (p.get("instrument") or {}).get("ticker") or ""
+            if ticker and t != ticker or not ticker and not (t.split("_")[0].upper() == sym and t.endswith("_US_EQ")):
+                continue
+            rec = self.book["pos"].get(sym)
+            bot = float(rec.get("qty") or 0) if rec and rec.get("status") == "filled" else 0.0
+            bot_locked = bot if rec and rec.get("stop_id") else 0.0
+            q = float(p.get("quantity") or 0) - float(p.get("quantityInPies") or 0) - bot
+            free = float(p.get("quantityAvailableForTrading") or 0) - (bot - bot_locked)
+            if q > 1e-9:
+                return t, q, max(0.0, free), float(p.get("currentPrice") or 0)
+        return None
+
+    def close_mine(self, sym: str, part: float, why: str, session: str | None, ticker: str | None = None,
+                   cap: float | None = None) -> list[str]:
+        """Market-sell `part` of YOUR shares of sym (not pie shares, not the bot's). Returns lines to show."""
+        if not (self.close_mine_on and self.api) or not sym or sym.upper() in self.guard_skip:
+            return []
+        pre = f"🤖 Trading 212 ({self.label}):"
+        got = self.mine(sym, ticker)
+        if not got:
+            return []
+        t, mine, _, price = got
+        if cap is not None:
+            mine = min(mine, cap)                     # never more than you held before the bot bought
+            if mine <= 1e-9:
+                return []
+        if session not in ("regular", "premarket", "afterhours", "overnight"):
+            return [f"{pre} {why}: US market closed, your {mine:g} {sym} NOT sold"]
+        n = mine if part >= 1 else (math.floor(mine * part) if mine * part >= 1 else mine)
+        rec = self.book["pos"].get(sym) or {}
+        for o in self.api.active_orders():            # your / the guard's stop holds the shares: cancel it
+            if (o.get("ticker") == t and float(o.get("quantity") or 0) < 0
+                    and o.get("id") != rec.get("stop_id")):
+                self.api.cancel(o.get("id"))
+        free = 0.0
+        for _ in range(4):
+            got = self.mine(sym, t)
+            free = got[2] if got else 0.0
+            if free >= n - 1e-9:
+                break
+            time.sleep(1.5)
+        n = min(n, free)
+        if n <= 0:
+            self.record(f"{sym} yours: couldn't free shares ({why})")
+            return [f"{pre} {why}: couldn't sell your {sym} yet (shares tied up in another order)"]
+        try:
+            self.api.market(t, -n, extended=session != "regular")
+        except OrderUnclear as e:
+            self.record(f"{sym} yours: sell reply unclear {e}")
+            return [f"{pre} {why}: sell of your {n:g} {sym} sent, reply unclear — check the app, NOT resending"]
+        except ApiError as e:
+            self.record(f"{sym} yours: sell refused {e}")
+            return [f"{pre} {why}: selling your {sym} refused — {short_error(e)}"]
+        left = mine - n
+        self.journal("sold yours", sym, n, price or None, session)
+        self.record(f"{sym} yours: sold {n:g} ({why})")
+        g = self.book["guard"]
+        if left <= 1e-9:
+            g.pop(t, None)
+            self.book["watch"].pop(t, None)
+        elif t in g:
+            g[t].update(id=None, stop=0.0)
+            self.book["guard_ts"] = 0                 # guard re-protects what's left on its next check
+        val = f" (~${n * price:,.0f})" if price else ""
+        return [f"{pre} {why}: sold {n:g} of YOUR {sym} at market, about {fp(price)}{val}"
+                + (f" · {left:g} left" if left > 1e-9 else "")]
+
+    def watch_mine(self, session: str | None) -> None:
+        """Every few minutes: sell a holding of yours whose run has peaked, or that keeps sliding."""
+        if session not in ("regular", "premarket", "afterhours", "overnight"):
+            return
+        book = self.book
+        if self.clock() - book.get("watch_ts", 0) < self.watch_every:
+            return
+        book["watch_ts"] = now = self.clock()
+        w = book["watch"]
+        bot = {r["ticker"] for r in book["pos"].values()}
+        seen = set()
+        for p in self.api.positions():
+            t = (p.get("instrument") or {}).get("ticker") or ""
+            name = t.split("_")[0]
+            price = float(p.get("currentPrice") or 0)
+            q = float(p.get("quantity") or 0) - float(p.get("quantityInPies") or 0)
+            if not t.endswith("_US_EQ") or t in bot or name.upper() in self.guard_skip or price <= 0 or q <= 0:
+                continue
+            if t not in w and str(p.get("createdAt") or "")[:10] == self.today():
+                continue                              # opened today (maybe a bot buy): watched from tomorrow
+            seen.add(t)
+            h = [x for x in (w.get(t) or []) if now - x[0] < 2 * 86400] + [[now, price]]
+            w[t] = h[-700:]
+            why = self.turn(h, now)
+            if why:
+                lines = self.close_mine(name, 1.0, why, session, ticker=t)
+                if lines:
+                    self.notify("\n".join(lines))
+        for t in [t for t in w if t not in seen]:
+            w.pop(t)
+
+    def turn(self, h: list, now: float) -> str | None:
+        """'peak passed …' or 'sliding …' from a holding's price history [[time, price], …], else None."""
+        prices = [x[1] for x in h]
+        price = prices[-1]
+        top = max(range(len(prices)), key=lambda i: (prices[i], i))
+        high = prices[top]
+        low = min(prices[:top + 1])
+        drop = 1 - price / high
+        def falling(n):
+            last = prices[-n:]
+            return len(last) == n and all(a > b for a, b in zip(last, last[1:]))
+        if low > 0 and high / low - 1 >= self.peak_run and drop >= self.peak_drop and falling(self.peak_falls):
+            return (f"peak passed (ran +{(high / low - 1) * 100:.0f}% to {fp(high)}, now "
+                    f"{drop * 100:.0f}% under it and falling)")
+        if drop >= self.slide and falling(self.slide_falls) and now - h[top][0] >= self.slide_calm:
+            return f"sliding with no recovery ({drop * 100:.0f}% under its high {fp(high)}, still falling)"
+        return None
 
     # ── portfolio guard: trailing stops on your own holdings ─────────────
     def guard(self) -> None:
@@ -910,7 +1066,8 @@ class Trader:
         for t in [t for t in g if t not in seen]:
             rec = g.pop(t)
             if rec.get("id") and rec["id"] not in active and self.guard_mode == "on":
-                self.notify(f"🛡️ Guard: {t.split('_')[0]} sold by its stop at about {fp(rec['stop'])}")
+                self.notify(f"🛡️ Guard: {t.split('_')[0]} sold by its stop at about {fp(rec['stop'])} "
+                            f"(or sold in the app / by the co-trader)")
         pct = f"{self.guard_pct * 100:.0f}%"
         if placed:
             self.notify(f"🛡️ Guard ({self.label}): {pct} trailing stop placed on {len(placed)} holding(s): "

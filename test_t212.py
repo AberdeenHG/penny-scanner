@@ -42,6 +42,8 @@ class FakeApi:
                 {"ticker": "ABCDl_EQ", "shortName": "ABCD", "type": "STOCK"}]
 
     def positions(self, ticker=None):
+        if ticker is None:
+            return [p for t in self.pos for p in self.positions(t)]
         q = self.pos.get(ticker, 0)
         reserved = sum(-o["quantity"] for o in self.orders.values() if o["ticker"] == ticker and o["quantity"] < 0)
         return [{"instrument": {"ticker": ticker}, "quantity": q, "quantityAvailableForTrading": q - reserved}] if q else []
@@ -161,7 +163,7 @@ class TestBuying(Base):
 
 class TestLifecycle(Base):
     def test_fill_then_stop_then_take_profit_then_exit(self):
-        self.make(held=100)          # you already own 100 ABCD yourself: the bot must never sell those
+        self.make(held=100, T212_CLOSE_MINE="off")   # you own 100 ABCD yourself; with CLOSE_MINE off never sold
         self.buy()
         self.api.fill(1)
         self.t.tick("regular")
@@ -365,6 +367,173 @@ class TestGuard(Base):
         self.t.tick("regular")
         guard_tickers = [o["ticker"] for o in self.api.stops()]
         self.assertEqual(guard_tickers.count("ABCD_US_EQ"), 1)          # only the bot's own stop
+
+
+class TestYourHoldings(TestGuard):
+    """The co-trader selling YOUR shares: alerts, SEC, peaks, slides, Telegram."""
+    def sells(self, ticker):
+        return [o for o in self.api.calls if o["type"] == "MARKET" and o["ticker"] == ticker and o["quantity"] < 0]
+
+    def test_sell_alert_sells_your_shares_after_cancelling_the_guard_stop(self):
+        self.make_guard(T212_ENABLED="on")
+        self.t.tick("regular")
+        lines = self.t.on_alert(alert("SELL", sym="AUID"), None, "regular")
+        self.assertEqual([o["quantity"] for o in self.sells("AUID_US_EQ")], [-1790.678])
+        self.assertNotIn("AUID_US_EQ", [o["ticker"] for o in self.api.stops()])
+        self.assertIn("sold 1790.68 of YOUR AUID", lines[-1])
+        self.assertNotIn("AUID_US_EQ", self.t.book["guard"])
+
+    def test_take_profit_sells_half_and_guard_reprotects_the_rest(self):
+        self.make_guard(T212_ENABLED="on")
+        self.t.tick("regular")
+        self.t.on_alert(alert("TRIM", sym="AUID"), None, "afterhours")
+        o = self.sells("AUID_US_EQ")[0]
+        self.assertEqual((o["quantity"], o["extended"]), (-895, True))
+        self.pass_(1)
+        left = [s["quantity"] for s in self.api.stops() if s["ticker"] == "AUID_US_EQ"]
+        self.assertEqual(len(left), 1)
+        self.assertAlmostEqual(left[0], -895.678)
+
+    def test_never_pies_skip_list_closed_market_or_switched_off(self):
+        self.make_guard(T212_ENABLED="on", T212_GUARD_SKIP="ROCK")
+        self.assertEqual(self.t.on_alert(alert("SELL", sym="PIE"), None, "regular"), [])
+        self.assertEqual(self.t.on_alert(alert("SELL", sym="ROCK"), None, "regular"), [])
+        self.assertIn("NOT sold", self.t.on_alert(alert("SELL", sym="AUID"), None, None)[0])
+        self.make_guard(T212_ENABLED="on", T212_CLOSE_MINE="off")
+        self.assertEqual(self.t.on_alert(alert("SELL", sym="AUID"), None, "regular"), [])
+        self.assertEqual(self.sells("AUID_US_EQ") + self.sells("ROCK_US_EQ") + self.sells("PIE_US_EQ"), [])
+
+    def test_sec_dilution_sells_yours(self):
+        self.make_guard()
+        self.t.sec_act("ROCK", "ROCK_US_EQ", {"form": "S-1", "date": "2026-12-09"}, ("bearish", 3, "offering"),
+                       "regular")
+        self.assertEqual([o["quantity"] for o in self.sells("ROCK_US_EQ")], [-600.0])
+        self.assertIn("sold 600 of YOUR ROCK", self.notes[-1])
+
+    def walk(self, prices, ticker="AUID_US_EQ"):
+        for p in prices:
+            self.api.price[ticker] = p
+            self.now[0] += 180
+            self.t.tick("regular")
+
+    def test_peak_passed_sells(self):
+        self.make_guard()
+        self.walk([0.50, 0.52, 0.56, 0.60, 0.62])
+        self.assertEqual(self.sells("AUID_US_EQ"), [])
+        self.walk([0.60, 0.585])
+        self.assertEqual(self.sells("AUID_US_EQ"), [])                      # only 6% under, not yet
+        self.walk([0.57])
+        self.assertEqual(len(self.sells("AUID_US_EQ")), 1)
+        self.assertIn("peak passed", " ".join(self.notes))
+
+    def test_slide_without_recovery_sells(self):
+        self.make_guard()
+        self.walk([0.51, 0.50, 0.49, 0.48, 0.47, 0.46, 0.45, 0.44])
+        self.assertEqual(self.sells("AUID_US_EQ"), [])                      # high only 21 min ago
+        self.walk([0.43, 0.42, 0.41])
+        self.assertEqual(len(self.sells("AUID_US_EQ")), 1)
+        self.assertIn("sliding with no recovery", " ".join(self.notes))
+
+    def test_choppy_or_recovering_is_kept(self):
+        self.make_guard()
+        self.walk([0.51, 0.45, 0.47, 0.44, 0.46, 0.43, 0.45, 0.44, 0.46, 0.45, 0.47, 0.46] * 2)
+        self.assertEqual(self.sells("AUID_US_EQ"), [])
+
+    def test_watch_only_in_sessions_and_not_new_positions(self):
+        self.make_guard()
+        self.api.price["NEW_US_EQ"] = 1.0
+        for p in [1.0, 1.3, 1.25, 1.2, 1.15]:
+            self.api.price["NEW_US_EQ"] = p
+            self.now[0] += 180
+            self.t.tick(None)
+        self.assertEqual(self.t.book["watch"], {})
+
+    def test_bot_and_you_both_hold(self):
+        t = self.make(held=100.0)
+        self.buy()
+        self.api.fill(1)
+        t.tick("regular")
+        lines = t.on_alert(alert("SELL"), dict(PLAN), "regular")
+        sold = [o["quantity"] for o in self.api.calls if o["type"] == "MARKET"]
+        self.assertEqual(sorted(sold), [-154.0, -100.0])                    # the bot's 154 and your 100
+        self.assertEqual(self.api.pos["ABCD_US_EQ"], 0)
+        self.assertEqual(len(lines), 2)
+
+
+class TestCloseCommand(TestGuard):
+    def scanner(self):
+        import os
+        os.environ.setdefault("UPSIDE_ONLY", "off")
+        import scanner as S
+        self.S = S
+        self.make_guard(T212_ENABLED="on")
+        return SimpleNamespace(notifier=SimpleNamespace(trader=self.t), state=SimpleNamespace(d={}))
+
+    def test_parse(self):
+        self.scanner()
+        cc = self.S.close_command
+        self.assertEqual(cc("close FFAI"), ("FFAI", 1.0))
+        self.assertEqual(cc("sell half $ffai"), ("FFAI", 0.5))
+        self.assertIsNone(cc("should I sell FFAI?"))
+        self.assertIsNone(cc("sell all"))
+
+    def test_asks_then_sells_on_yes(self):
+        sc = self.scanner()
+        S, now = self.S, NOON
+        S.session_at = lambda ts: "regular"
+        ask = S.Scanner.close_by_hand(sc, "close AUID", now)
+        self.assertIn("Reply YES", " ".join(ask.lines))
+        self.assertEqual(self.api.calls, [])
+        done = S.Scanner.close_by_hand(sc, "yes", now + 60)
+        self.assertIn("sold 1790.68 of YOUR AUID", " ".join(done.lines))
+
+    def test_yes_expires(self):
+        sc = self.scanner()
+        S = self.S
+        S.Scanner.close_by_hand(sc, "close AUID", NOON)
+        late = S.Scanner.close_by_hand(sc, "yes", NOON + 400)
+        self.assertEqual(late.title, "nothing to confirm")
+        self.assertEqual(self.api.calls, [])
+
+
+class TestApiAuth(unittest.TestCase):
+    class Resp:
+        def __init__(self, code, body=b"[]"):
+            self.status_code, self.content, self.text = code, body, body.decode()
+
+        def json(self):
+            return []
+
+    class Sess:
+        def __init__(self, good):
+            self.good, self.auth, self.tried = good, None, []
+
+        def get(self, url, params=None, timeout=None):
+            self.tried.append(self.auth)
+            return TestApiAuth.Resp(200 if self.auth == self.good else 401)
+
+    def test_strips_spaces_and_newlines(self):
+        s = self.Sess(("KEY123", "SECRET456"))
+        api = T.Api("live", " KEY123\n", "SECRET 456 \r\n", session=s)
+        api.positions()
+        self.assertEqual(s.tried, [("KEY123", "SECRET456")])
+        self.assertTrue(api.auth_ok)
+
+    def test_swapped_key_and_secret_recovered(self):
+        s = self.Sess(("KEY123", "SECRET456"))
+        api = T.Api("live", "SECRET456", "KEY123", session=s)
+        api.positions()
+        self.assertEqual(s.tried, [("SECRET456", "KEY123"), ("KEY123", "SECRET456")])
+        self.assertTrue(api.swapped and api.auth_ok)
+
+    def test_really_wrong_key_still_401(self):
+        s = self.Sess(("KEY123", "SECRET456"))
+        api = T.Api("live", "nope", "nada", session=s)
+        with self.assertRaises(T.ApiError) as e:
+            api.positions()
+        self.assertEqual(e.exception.status, 401)
+        self.assertEqual(len(s.tried), 2)                   # one swap, then gives up
+        api.positions.__self__  # still usable
 
 
 if __name__ == "__main__":
