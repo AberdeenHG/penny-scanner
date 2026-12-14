@@ -125,8 +125,31 @@ class Api:
     def __init__(self, mode: str, key: str, secret: str, session: requests.Session | None = None) -> None:
         self.base = HOSTS[mode]
         self.s = session or requests.Session()
+        # pasted values often carry stray spaces / line breaks, which Trading 212 rejects with 401
+        key, secret = "".join((key or "").split()), "".join((secret or "").split())
         self.s.auth = (key, secret)  # HTTP Basic: key is the username, secret the password
+        self.swapped = False
+        self.auth_ok: bool | None = None
         self.last: dict[str, float] = {}
+        log.info("Trading 212 key: %d characters, secret: %d characters (values never logged)",
+                 len(key), len(secret))
+
+    def _unauthorised(self) -> bool:
+        """After a 401, try once with key and secret swapped (pasted into each other's boxes).
+        True when it's worth retrying the request."""
+        if self.auth_ok or self.swapped:
+            return False
+        self.swapped = True
+        self.s.auth = (self.s.auth[1], self.s.auth[0])
+        log.warning("Trading 212 said 401 (unauthorised); trying with key and secret swapped")
+        return True
+
+    def _ok(self) -> None:
+        if not self.auth_ok:
+            self.auth_ok = True
+            log.info("Trading 212 accepted the API key%s",
+                     " (T212_API_KEY and T212_API_SECRET are swapped in GitHub, fix when convenient)"
+                     if self.swapped else "")
 
     def _wait(self, bucket: str) -> None:
         gap = MIN_GAP.get(bucket, 0)
@@ -148,8 +171,11 @@ class Api:
             if r.status_code == 429 or r.status_code >= 500:
                 time.sleep(3 * (attempt + 1))
                 continue
+            if r.status_code == 401 and self._unauthorised():
+                continue
             if r.status_code >= 400:
                 raise ApiError(r.status_code, r.text)
+            self._ok()
             return r.json() if r.content else None
         raise ApiError(429, "rate limited")
 
