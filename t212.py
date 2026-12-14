@@ -27,6 +27,8 @@ Your own holdings (T212_CLOSE_MINE=on, the default; off = the bot never sells yo
     slide       → T212_SLIDE (12%) under its high of the last 2 days, T212_SLIDE_FALLS (4) lower prices
                   in a row and no new high for 30 min → sell all
   Shares in pies and tickers in T212_GUARD_SKIP are never sold. Only during US trading sessions.
+  Pause / resume from Telegram: 'autoclose off' / 'autoclose on' (the bot pins the switch in your chat,
+  both scanners read the pin within 2 minutes; your 'close ABCD' requests still work while paused).
 
 Settings (GitHub → Settings → Secrets and variables → Actions)
   secrets:   T212_API_KEY, T212_API_SECRET
@@ -269,7 +271,7 @@ class Trader:
         if self.guard_mode != "off" and not (key and secret) and api is None:
             log.warning("T212_GUARD is set but T212_API_KEY / T212_API_SECRET are missing — guard off")
             self.guard_mode = "off"
-        self.close_mine_on = _on(env, "T212_CLOSE_MINE", "on")
+        self.close_mine_on = self.close_mine_env = _on(env, "T212_CLOSE_MINE", "on")   # the scanner can pause it
         self.watch_every = _num(env, "T212_WATCH_EVERY_MIN", 3) * 60
         self.peak_run = _num(env, "T212_PEAK_RUN", 0.20)
         self.peak_drop = _num(env, "T212_PEAK_DROP", 0.07)
@@ -902,9 +904,10 @@ class Trader:
         return None
 
     def close_mine(self, sym: str, part: float, why: str, session: str | None, ticker: str | None = None,
-                   cap: float | None = None) -> list[str]:
-        """Market-sell `part` of YOUR shares of sym (not pie shares, not the bot's). Returns lines to show."""
-        if not (self.close_mine_on and self.api) or not sym or sym.upper() in self.guard_skip:
+                   cap: float | None = None, force: bool = False) -> list[str]:
+        """Market-sell `part` of YOUR shares of sym (not pie shares, not the bot's). Returns lines to show.
+        force = you asked for it in Telegram, so it runs even while auto-close is paused."""
+        if not ((self.close_mine_on or force) and self.api) or not sym or sym.upper() in self.guard_skip:
             return []
         pre = f"🤖 Trading 212 ({self.label}):"
         got = self.mine(sym, ticker)

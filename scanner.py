@@ -995,6 +995,10 @@ CLOSE_RE = re.compile(r"^/?(?:close|sell|exit|dump)\s+(half\s+)?(?:of\s+)?(?:my\
 YES_RE = re.compile(r"^(yes|y|yes close|yes sell|confirm|do it)\s*[.!]?$", re.I)
 
 
+AUTOCLOSE_RE = re.compile(r"^/?auto[- ]?close(?:\s+(on|off))?\s*[.!]?$", re.I)
+PIN_ON, PIN_OFF = "AUTO-CLOSE ON", "AUTO-CLOSE OFF"
+
+
 def close_command(text: str):
     """'close FFAI' → ('FFAI', 1.0); 'sell half FFAI' / 'sell FFAI half' → ('FFAI', 0.5); else None."""
     m = CLOSE_RE.match((text or "").strip())
@@ -1955,6 +1959,57 @@ class Notifier:
                               json_body={"chat_id": self.cfg.telegram_chat, "text": text[:4000], "parse_mode": "HTML",
                                          "disable_web_page_preview": True}) is not False
 
+    # ── auto-close switch: a pinned message in your chat, read by both scanners ──
+    def pin_switch(self, on: bool) -> bool:
+        text = (f"{'🟢' if on else '🔴'} {PIN_ON if on else PIN_OFF}: the co-trader "
+                + ("may sell your own holdings again (peaks, slides, sell alerts, SEC)." if on else
+                   "will NOT sell your own holdings automatically. Your 'close ABCD' requests and the "
+                   "15% stop-losses still work.")
+                + " Send 'autoclose on' / 'autoclose off' to change.")
+        base = f"https://api.telegram.org/bot{self.cfg.telegram_token}"
+        try:
+            r = self.http.s.post(f"{base}/sendMessage", json={"chat_id": self.cfg.telegram_chat, "text": text},
+                                 timeout=15)
+            mid = ((r.json() or {}).get("result") or {}).get("message_id")
+            if not mid:
+                return False
+            r = self.http.s.post(f"{base}/pinChatMessage", timeout=15, json={
+                "chat_id": self.cfg.telegram_chat, "message_id": mid, "disable_notification": True})
+            ok = r.status_code < 300
+        except (requests.RequestException, ValueError) as e:
+            log.warning("Auto-close switch not pinned: %s", e)
+            return False
+        if ok:
+            self._switch = (time.time(), on)
+        return ok
+
+    def autoclose_switch(self, now: float) -> bool | None:
+        """True / False from the pinned switch message, None when nothing is pinned. Checked every 2 min."""
+        last = getattr(self, "_switch", None)
+        if last and now - last[0] < 120:
+            return last[1]
+        if "telegram" not in self.channels:
+            return None
+        data = self.http.get_json(f"https://api.telegram.org/bot{self.cfg.telegram_token}/getChat",
+                                  params={"chat_id": self.cfg.telegram_chat}, source="telegram", timeout=15)
+        if data is None:
+            return last[1] if last else None          # Telegram unreachable: keep the last known setting
+        text = (((data.get("result") or {}).get("pinned_message") or {}).get("text") or "")
+        val = False if PIN_OFF in text else True if PIN_ON in text else None
+        if last and last[1] != val:
+            log.info("Auto-close switch is now %s", {True: "ON", False: "OFF", None: "not set (on)"}[val])
+        self._switch = (now, val)
+        return val
+
+    def apply_switch(self) -> None:
+        tr = self.trader
+        if tr is None or not hasattr(tr, "close_mine_env"):
+            return
+        try:
+            tr.close_mine_on = tr.close_mine_env and self.autoclose_switch(time.time()) is not False
+        except Exception as e:  # noqa: BLE001 — a switch problem must never stop alerts or trading
+            log.warning("Auto-close switch check failed: %s", e)
+
     def resend(self) -> None:
         """Retry messages that failed earlier, oldest first, until they are too old to be useful."""
         if "telegram" not in self.channels:
@@ -1974,6 +2029,7 @@ class Notifier:
     def send(self, a: Alert) -> None:
         if self.trader and self.trader.enabled and a.symbol:
             try:   # place / close the Trading 212 order first, then say what happened in this alert
+                self.apply_switch()
                 plan = ((self.state.d.get("trades") or {}).get(a.symbol)) if self.state else None
                 a.lines.extend(self.trader.on_alert(a, plan, session_at(time.time())))
             except Exception:  # noqa: BLE001 — a trading problem must never stop the alerts
@@ -2594,13 +2650,36 @@ class Scanner:
         al.decision = [f"{verdict} · {sym} {pct(q['pct'])} at {fp(q['price'])}", f"Catalyst: {ex['summary']}"]
         return al
 
+    def autoclose_command(self, text: str) -> "Alert":
+        """'autoclose off' pauses the co-trader selling your own holdings (both scanners), 'autoclose on'
+        resumes it, 'autoclose' says which it is."""
+        tr, n = self.notifier.trader, self.notifier
+        want = (AUTOCLOSE_RE.match(text).group(1) or "").lower()
+        if not tr.close_mine_env:
+            return Alert("QUERY", "", "auto-close", ["Selling your holdings is switched off in GitHub "
+                                                    "(T212_CLOSE_MINE=off), so there is nothing to pause."], [], 2)
+        if want:
+            if not n.pin_switch(want == "on"):
+                return Alert("QUERY", "", "auto-close", ["Couldn't change the switch (Telegram didn't take the pin). "
+                                                        "Try again in a minute."], [], 2)
+            n.apply_switch()
+            return Alert("QUERY", "", f"auto-close {want.upper()}", [
+                ("Resumed: the co-trader may sell your holdings again on peaks, slides, sell alerts and bad "
+                 "SEC filings." if want == "on" else
+                 "Paused: the co-trader won't sell your holdings by itself. It still buys and sells its own "
+                 "trades, your 15% stop-losses stay, and 'close ABCD' still works."),
+                "Both scanners pick this up within 2 minutes. The switch is pinned at the top of this chat."], [], 2)
+        on = n.autoclose_switch(time.time()) is not False
+        return Alert("QUERY", "", f"auto-close is {'ON' if on else 'OFF'}",
+                     ["Send 'autoclose off' to pause selling your holdings, 'autoclose on' to resume."], [], 2)
+
     def close_by_hand(self, text: str, now: float) -> "Alert":
         """'close FFAI' asks first; 'yes' within 5 minutes sells your shares (and the bot's) at market."""
         tr = self.notifier.trader
         cmd = close_command(text)
         if cmd:
             sym, part = cmd
-            if not tr.close_mine_on:
+            if not tr.close_mine_env:
                 return Alert("QUERY", sym, "close", ["Selling your holdings is switched off (T212_CLOSE_MINE=off)."], [], 2)
             got = tr.mine(sym)
             bot = (tr.book["pos"].get(sym) or {}).get("qty") or 0
@@ -2619,7 +2698,7 @@ class Scanner:
         lines = []
         if tr.enabled:
             lines += tr.exit(sym, part, "your request", (self.state.d.get("trades") or {}).get(sym), session)
-        lines += tr.close_mine(sym, part, "your request", session)
+        lines += tr.close_mine(sym, part, "your request", session, force=True)
         return Alert("QUERY", sym, "sold on request", lines or [f"Nothing of {sym} to sell."], [], 2)
 
     def poll_commands(self, now: float) -> int:
@@ -2659,7 +2738,10 @@ class Scanner:
                         "list = today's confirmed-news list",
                         "Co-trader: what did you buy today? · trades · positions · p&l yesterday · did you buy BFLR",
                         "Sell one of your holdings now: close FFAI · sell half FFAI (asks you to reply YES)",
+                        "Pause / resume the co-trader selling your holdings by itself: autoclose off · autoclose on",
                         clock_line(now)], [], 2)
+                elif AUTOCLOSE_RE.match(text) and self.notifier.trader:
+                    al = self.autoclose_command(text)
                 elif (close_command(text) or YES_RE.match(text)) and self.notifier.trader and self.notifier.trader.api:
                     al = self.close_by_hand(text, now)
                 elif is_trades_question(text) and self.notifier.trader and self.notifier.trader.api:
@@ -3831,6 +3913,7 @@ def main(argv=None) -> int:
                 loaded = started
                 scanner.load_universe()
             alerts = scanner.cycle()
+            notifier.apply_switch()               # 'autoclose off' pinned in Telegram pauses selling your shares
             notifier.trader.tick(session)         # fills, stops, closing time, portfolio guard
             log.info("Cycle done in %.0fs · %d alerts · %s", time.time() - started, len(alerts), scanner.health_line())
         except Exception:  # keep the loop alive; one bad response shouldn't kill the run

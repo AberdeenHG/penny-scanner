@@ -496,6 +496,73 @@ class TestCloseCommand(TestGuard):
         self.assertEqual(self.api.calls, [])
 
 
+class TestAutocloseSwitch(TestGuard):
+    class Http:
+        def __init__(self):
+            self.pinned, self.posts, self.gets = "", [], 0
+            outer = self
+
+            class Sess:
+                def post(self, url, json=None, timeout=None):
+                    outer.posts.append((url.rsplit("/", 1)[-1], json))
+                    if url.endswith("sendMessage"):
+                        outer.last = json["text"]
+                        return SimpleNamespace(status_code=200, json=lambda: {"result": {"message_id": 7}})
+                    outer.pinned = outer.last
+                    return SimpleNamespace(status_code=200, json=lambda: {"ok": True})
+            self.s = Sess()
+
+        def get_json(self, url, params=None, source=None, timeout=None):
+            self.gets += 1
+            return {"result": {"pinned_message": {"text": self.pinned}} if self.pinned else {}}
+
+    def setup_scanner(self):
+        import os
+        os.environ.setdefault("UPSIDE_ONLY", "off")
+        import scanner as S
+        self.S = S
+        self.make_guard(T212_ENABLED="on")
+        n = S.Notifier(S.Config(), S.Http())
+        n.http, n.channels, n.trader = self.Http(), ["telegram"], self.t
+        sc = SimpleNamespace(notifier=n, state=SimpleNamespace(d={}))
+        return S, n, sc
+
+    def test_off_pauses_selling_yours_and_on_resumes(self):
+        S, n, sc = self.setup_scanner()
+        al = S.Scanner.autoclose_command(sc, "autoclose off")
+        self.assertEqual(al.title, "auto-close OFF")
+        self.assertIn("AUTO-CLOSE OFF", n.http.pinned)
+        self.assertFalse(self.t.close_mine_on)
+        self.assertEqual(self.t.on_alert(alert("SELL", sym="AUID"), None, "regular"), [])
+        S.session_at = lambda ts: "regular"
+        S.Scanner.close_by_hand(sc, "close AUID", NOON)                  # asking by hand still works
+        done = S.Scanner.close_by_hand(sc, "yes", NOON + 30)
+        self.assertIn("of YOUR AUID", " ".join(done.lines))
+        S.Scanner.autoclose_command(sc, "Autoclose on")
+        self.assertTrue(self.t.close_mine_on)
+        self.assertIn("AUTO-CLOSE ON", n.http.pinned)
+
+    def test_other_scanner_reads_the_pin(self):
+        S, n, sc = self.setup_scanner()
+        n.http.pinned = "🔴 AUTO-CLOSE OFF: ..."
+        n.apply_switch()
+        self.assertFalse(self.t.close_mine_on)
+        n.http.pinned = "🟢 AUTO-CLOSE ON: ..."
+        n.apply_switch()
+        self.assertFalse(self.t.close_mine_on)                          # cached for 2 minutes
+        n._switch = (n._switch[0] - 130, n._switch[1])
+        n.apply_switch()
+        self.assertTrue(self.t.close_mine_on)
+
+    def test_nothing_pinned_means_on_and_parse(self):
+        S, n, sc = self.setup_scanner()
+        n.apply_switch()
+        self.assertTrue(self.t.close_mine_on)
+        self.assertEqual(S.Scanner.autoclose_command(sc, "autoclose").title, "auto-close is ON")
+        self.assertIsNone(S.AUTOCLOSE_RE.match("autoclose maybe"))
+        self.assertTrue(S.AUTOCLOSE_RE.match("/auto-close off"))
+
+
 class TestApiAuth(unittest.TestCase):
     class Resp:
         def __init__(self, code, body=b"[]"):
