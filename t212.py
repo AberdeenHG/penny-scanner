@@ -37,16 +37,24 @@ Settings (GitHub → Settings → Secrets and variables → Actions)
              T212_PER_TRADE    money per trade, account currency (default 50)
              T212_MAX_TRADES   new buys per scanner per day (default 5)
              T212_MAX_OPEN     positions open at once per scanner (default 3)
-             T212_SIGNALS      which alerts buy: BUY, ENTER, WATCH (default BUY)
-             T212_LIVE_UNPROVEN  on to allow ENTER/WATCH buys with real money (default off)
+             T212_SIGNALS      which alerts buy: BUY, EARLY, ENTER, WATCH (default BUY,EARLY)
+                               EARLY = the bot's own day-trade entry on any up-move alert (parabolic,
+                               runner, black swan up, overnight, ENTER?): only while the stock is up
+                               T212_EARLY_MIN_GAIN..T212_EARLY_MAX_GAIN on the day (10%..60%, so it doesn't
+                               chase a +150% spike), holding above VWAP but not stretched more than
+                               T212_EARLY_MAX_VWAP (15%) over it, no bad news / wide spread / SEC pump risk.
+             T212_LIVE_UNPROVEN  on to also allow ENTER/WATCH buys with real money (default off)
+             Profit lock (every bot trade): once up T212_LOCK_START (5%) the stop moves to breakeven, and
+                               it sells when the price drops T212_LOCK_TRAIL (4%) from its peak.
+             Time stop (EARLY trades): sold if not up T212_TIME_MIN_GAIN (2%) after T212_TIME_STOP_MIN (30).
              T212_EXTENDED     on to also trade pre-market and after-hours (market orders: the API takes
                                no limit orders outside regular hours).
              T212_EXIT_LOSS    sell early when down this much from the buy price AND still falling over
-                               the last T212_EXIT_FALLS checks (default 0.04 = 4%, 3 checks)
-             T212_MAX_LOSS     sell at once when down this much, falling or not (default 0.08 = 8%)
+                               the last T212_EXIT_FALLS checks (default 0.03 = 3%, 3 checks)
+             T212_MAX_LOSS     sell at once when down this much, falling or not (default 0.06 = 6%)
                                Tighter outside regular hours: T212_EXT_EXIT_LOSS / T212_EXT_MAX_LOSS for
-                               pre-market and after-hours (3% / 6%), T212_NIGHT_EXIT_LOSS / T212_NIGHT_MAX_LOSS
-                               overnight (2.5% / 5%). The stop order placed at buy time is never wider than
+                               pre-market and after-hours (2.5% / 5%), T212_NIGHT_EXIT_LOSS / T212_NIGHT_MAX_LOSS
+                               overnight (2% / 4%). The stop order placed at buy time is never wider than
                                that session's max loss.
              T212_OVERNIGHT    on to also buy in the overnight session (only stocks Trading 212 offers 24/5,
                                market orders, T212_OVERNIGHT_SIZE of the normal amount, default 0.5)
@@ -257,7 +265,7 @@ class Api:
 class Trader:
     def __init__(self, env=None, api: Api | None = None, notify=None, state: dict | None = None,
                  fx_fetch=None, clock=time.time, session_fn=None, filings_fn=None, risk_fn=None,
-                 classify_fn=None) -> None:
+                 classify_fn=None, info_fn=None) -> None:
         env = os.environ if env is None else env
         self.enabled = _on(env, "T212_ENABLED")
         self.mode = "live" if (env.get("T212_MODE") or "").strip().lower() == "live" else "practice"
@@ -287,19 +295,27 @@ class Trader:
         self.per_trade = _num(env, "T212_PER_TRADE", 50)
         self.max_trades = int(_num(env, "T212_MAX_TRADES", 5))
         self.max_open = int(_num(env, "T212_MAX_OPEN", 3))
-        self.signals = {x.strip().upper().rstrip("?") for x in (env.get("T212_SIGNALS") or "BUY").split(",") if x.strip()}
+        self.signals = {x.strip().upper().rstrip("?") for x in (env.get("T212_SIGNALS") or "BUY,EARLY").split(",")
+                        if x.strip()}
         if self.mode == "live" and not _on(env, "T212_LIVE_UNPROVEN"):
-            self.signals &= {"BUY"}       # real money only on the scanner's proven BUY calls
+            self.signals &= {"BUY", "EARLY"}   # real money: proven BUY calls and the bot's own EARLY rule
+        self.early_min = _num(env, "T212_EARLY_MIN_GAIN", 0.10)
+        self.early_max = _num(env, "T212_EARLY_MAX_GAIN", 0.60)
+        self.early_vwap = _num(env, "T212_EARLY_MAX_VWAP", 0.15)
+        self.lock_start = _num(env, "T212_LOCK_START", 0.05)
+        self.lock_trail = _num(env, "T212_LOCK_TRAIL", 0.04)
+        self.time_stop = _num(env, "T212_TIME_STOP_MIN", 30) * 60
+        self.time_gain = _num(env, "T212_TIME_MIN_GAIN", 0.02)
         self.extended = _on(env, "T212_EXTENDED")
         self.overnight = _on(env, "T212_OVERNIGHT")
         self.night_size = _num(env, "T212_OVERNIGHT_SIZE", 0.5)
         # (sell early when down this much AND falling, sell at once when down this much) per session:
         # tighter outside regular hours, where spreads are wider and Trading 212 stop orders may not trigger
         self.limits = {
-            "regular": (_num(env, "T212_EXIT_LOSS", 0.04), _num(env, "T212_MAX_LOSS", 0.08)),
-            "premarket": (_num(env, "T212_EXT_EXIT_LOSS", 0.03), _num(env, "T212_EXT_MAX_LOSS", 0.06)),
-            "afterhours": (_num(env, "T212_EXT_EXIT_LOSS", 0.03), _num(env, "T212_EXT_MAX_LOSS", 0.06)),
-            "overnight": (_num(env, "T212_NIGHT_EXIT_LOSS", 0.025), _num(env, "T212_NIGHT_MAX_LOSS", 0.05)),
+            "regular": (_num(env, "T212_EXIT_LOSS", 0.03), _num(env, "T212_MAX_LOSS", 0.06)),
+            "premarket": (_num(env, "T212_EXT_EXIT_LOSS", 0.025), _num(env, "T212_EXT_MAX_LOSS", 0.05)),
+            "afterhours": (_num(env, "T212_EXT_EXIT_LOSS", 0.025), _num(env, "T212_EXT_MAX_LOSS", 0.05)),
+            "overnight": (_num(env, "T212_NIGHT_EXIT_LOSS", 0.02), _num(env, "T212_NIGHT_MAX_LOSS", 0.04)),
         }
         self.exit_loss, self.max_loss = self.limits["regular"]
         self.exit_falls = max(2, int(_num(env, "T212_EXIT_FALLS", 3)))
@@ -313,6 +329,7 @@ class Trader:
         # SEC watch (the scanner passes these): a ticker's filing history, its pump-risk flags before a buy,
         # and how to grade one filing
         self.filings_fn, self.risk_fn, self.classify_fn = filings_fn, risk_fn, classify_fn
+        self.info_fn = info_fn            # sym -> {day_gain, last, vwap, g15} from the scanner, for EARLY buys
         self.sec_every = _num(env, "T212_SEC_EVERY_MIN", 30) * 60
         self.sec_watch_on = _on(env, "T212_SEC_WATCH", "on")
         self.state: dict = {}
@@ -427,13 +444,48 @@ class Trader:
             return "WATCH"
         return None
 
+    EARLY_KINDS = ("PARABOLIC", "RUNNER", "BLACKSWAN", "OVERNIGHT", "ENTRY", "BUY")
+
+    def early(self, al, session: str | None) -> tuple[bool, str]:
+        """The bot's own day-trade entry: (buy?, why not). Early in the move, holding above VWAP, not stretched."""
+        if al.kind not in self.EARLY_KINDS:
+            return False, ""
+        said = " ".join(getattr(al, "decision", []) or []).lower()
+        if "bad news" in said or "too wide" in said:
+            return False, "bad news or wide spread"
+        info = self.info_fn(al.symbol) if self.info_fn else None
+        if not info or info.get("day_gain") is None:
+            return False, ""
+        g, last, vwap = info["day_gain"], info.get("last") or al.price, info.get("vwap")
+        if g < self.early_min:
+            return False, ""
+        if g > self.early_max:
+            return False, f"already +{g * 100:.0f}% today, too late to chase (max +{self.early_max * 100:.0f}%)"
+        if vwap and last:
+            if last < vwap * 0.99:
+                return False, "below VWAP, the move is fading"
+            if last > vwap * (1 + self.early_vwap):
+                return False, f"{(last / vwap - 1) * 100:.0f}% over VWAP, too stretched"
+        return True, ""
+
     def enter(self, al, plan: dict | None, session: str | None) -> list[str]:
         sym, sig = al.symbol, self.signal_of(al)
-        if sig not in self.signals:
-            return []
         pre = f"🤖 Trading 212 ({self.label}):"
         if sym in self.book["pos"]:
             return []                                   # already in it
+        if sig not in self.signals:
+            if "EARLY" not in self.signals:
+                return []
+            ok, why = self.early(al, session)
+            if not ok:
+                return [f"{pre} no early buy: {why}"] if why else []
+            sig = "EARLY"
+            info = self.info_fn(sym) or {}
+            price = info.get("last") or al.price
+            if not price or session not in self.limits:
+                return []
+            plan = {"open": True, "stop": price * (1 - self.limits[session][1]), "entry": price}
+            al.price = price
         if not plan or not plan.get("open") or not plan.get("stop"):
             return [f"{pre} no stop in the plan, not buying"]
         price = al.price or plan.get("entry")
@@ -472,7 +524,7 @@ class Trader:
             return [f"{pre} {budget:.0f} {self.currency} buys less than one share, skipped"]
         ticker = inst["ticker"]
         before, _ = self.held_qty(ticker)
-        rec = {"sym": sym, "ticker": ticker, "want": qty, "before": before, "qty": 0, "ts": self.clock(),
+        rec = {"sym": sym, "ticker": ticker, "want": qty, "before": before, "qty": 0, "ts": self.clock(), "kind": sig,
                "stop": tick_round(max(plan["stop"], price * (1 - self.limits[session][1]))), "status": "pending", "id": None, "stop_id": None, "closing": 0.0,
                "unclear": 0, "session": session, "entry": price, "prices": []}
         try:
@@ -496,7 +548,9 @@ class Trader:
             days.pop(d)
         self.record(f"{sym} {how}")
         self.journal("buy sent", sym, qty, price, session)
-        return [f"{pre} {how} (~{qty * limit / rate:,.0f} {self.currency}) · stop {fp(rec['stop'])} goes in once filled"]
+        tag = "EARLY entry: " if sig == "EARLY" else ""
+        return [f"{pre} {tag}{how} (~{qty * limit / rate:,.0f} {self.currency}) · stop {fp(rec['stop'])} goes in once "
+                f"filled · profit lock from +{self.lock_start * 100:.0f}%"]
 
     def exit(self, sym: str, part: float, why: str, plan: dict | None, session: str | None) -> list[str]:
         rec = self.book["pos"].get(sym)
@@ -663,6 +717,8 @@ class Trader:
             return
         if rec.get("closing"):
             self.sell(rec, rec["closing"], session)
+        elif rec.pop("fresh_stop", False):
+            pass                                  # stop just moved this cycle: it's not in `active` yet
         elif not rec.get("stop_id") or rec["stop_id"] not in active:
             rec["stop_id"] = None
             self.protect(rec)
@@ -679,11 +735,21 @@ class Trader:
         exit_loss, max_loss = self.limits.get(session or "", self.limits["afterhours"])
         last = rec["prices"][-self.exit_falls:]
         falling = len(last) == self.exit_falls and all(a > b for a, b in zip(last, last[1:]))
-        if loss >= max_loss:
+        high = rec["high"] = max(rec.get("high") or entry, price)
+        up = high / entry - 1
+        if up >= self.lock_start and price <= high * (1 - self.lock_trail):
+            why = (f"profit locked: ran +{up * 100:.0f}% to {fp(high)}, now {(1 - price / high) * 100:.0f}% off the "
+                   f"peak ({(price / entry - 1) * 100:+.0f}% on the trade)")
+        elif (rec.get("kind") == "EARLY" and self.time_stop and self.clock() - rec["ts"] >= self.time_stop
+              and price < entry * (1 + self.time_gain) and up < self.lock_start):
+            why = f"not working after {self.time_stop / 60:.0f} min ({(price / entry - 1) * 100:+.1f}%)"
+        elif loss >= max_loss:
             why = f"down {loss * 100:.1f}% from {fp(entry)}"
         elif loss >= exit_loss and falling:
             why = f"down {loss * 100:.1f}% and still falling ({self.exit_falls} lower prices in a row)"
         else:
+            if up >= self.lock_start and rec.get("stop", 0) < entry and price > entry * 1.01:
+                self.raise_stop(rec, tick_round(entry * 1.002))      # a winner never turns into a loser
             return False
         sold = self.sell(rec, 1.0, session)
         if sold:
@@ -692,6 +758,24 @@ class Trader:
         elif sold is None:
             self.notify(f"🤖⚠️ Trading 212: early exit on {rec['sym']} ({why}) couldn't sell yet, retrying")
         return True
+
+    def raise_stop(self, rec: dict, new: float) -> None:
+        if new <= rec.get("stop", 0):
+            return
+        if rec.get("stop_id"):
+            try:
+                self.api.cancel(rec["stop_id"])
+            except ApiError as e:
+                self.record(f"{rec['sym']} stop move failed {e}")
+                return
+        rec["stop"], rec["stop_id"] = new, None
+        for _ in range(4):                      # a cancelled stop takes a moment to release the shares
+            if self.held_qty(rec["ticker"])[1] >= rec["qty"]:
+                break
+            time.sleep(1.5)
+        self.protect(rec)
+        rec["fresh_stop"] = True
+        self.record(f"{rec['sym']} stop raised to {fp(new)} (breakeven)")
 
     # ── "what did the co-trader buy today?" ───────────────────────────────
     def trades_report(self, day=None, sym: str | None = None) -> list[str]:

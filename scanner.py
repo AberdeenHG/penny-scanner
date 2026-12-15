@@ -2653,6 +2653,11 @@ class Scanner:
         al.decision = [f"{verdict} · {sym} {pct(q['pct'])} at {fp(q['price'])}", f"Catalyst: {ex['summary']}"]
         return al
 
+    def trade_info(self, sym: str) -> dict | None:
+        """What the co-trader's EARLY rule needs: today's move, last price, VWAP, last 15-min move."""
+        a = self.analysis.get(sym)
+        return None if not a else {"day_gain": a.day_gain, "last": a.last, "vwap": a.vwap, "g15": a.g15}
+
     # ── plain-English questions, answered by Claude with the scanner's own tools ──
     @property
     def asker(self) -> Asker:
@@ -3943,7 +3948,7 @@ def main(argv=None) -> int:
     notifier.state = state
     notifier.trader = Trader(state=state.d, notify=lambda text: notifier.send(Alert("INFO", "", text, [], [], 4)),
                              session_fn=session_at, filings_fn=scanner.filings_any, risk_fn=scanner.buy_risk,
-                             classify_fn=classify_filing)
+                             classify_fn=classify_filing, info_fn=scanner.trade_info)
     if not scanner.load_universe():
         log.error("No stock universe available (Nasdaq screener unreachable and no cache).")
         state.save()
