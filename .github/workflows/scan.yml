@@ -77,6 +77,10 @@ jobs:
       # Trading 212 auto-trading (see t212.py). OFF unless the T212_ENABLED variable is "on".
       T212_API_KEY: ${{ secrets.T212_API_KEY }}
       T212_API_SECRET: ${{ secrets.T212_API_SECRET }}
+      # plain-English answers on Telegram (Claude); unset = ticker checks only
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      AI_MODEL: ${{ vars.AI_MODEL }}
+      AI_MAX_PER_DAY: ${{ vars.AI_MAX_PER_DAY }}
       T212_ENABLED: ${{ vars.T212_ENABLED }}
       T212_MODE: ${{ vars.T212_MODE }}
       T212_PER_TRADE: ${{ vars.T212_PER_TRADE }}
