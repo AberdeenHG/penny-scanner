@@ -22,9 +22,9 @@ Your own holdings (T212_CLOSE_MINE=on, the default; off = the bot never sells yo
   Telegram 'close ABCD' / 'sell half ABCD' → asks you to reply YES, then sells
   Peak watch (with T212_GUARD=on, every T212_WATCH_EVERY_MIN, default 3), from each stock's own
   recent high, never from what you paid:
-    peak passed → it ran T212_PEAK_RUN (20%) off its low to a high, is now T212_PEAK_DROP (7%) under
+    peak passed → it ran T212_PEAK_RUN (20%) off its low to a high, is now T212_PEAK_DROP (5%) under
                   that high and fell 3 checks in a row → sell all
-    slide       → T212_SLIDE (12%) under its high of the last 2 days, T212_SLIDE_FALLS (4) lower prices
+    slide       → T212_SLIDE (8%) under its high of the last 2 days, T212_SLIDE_FALLS (4) lower prices
                   in a row and no new high for 30 min → sell all
   Shares in pies and tickers in T212_GUARD_SKIP are never sold. Only during US trading sessions.
   Pause / resume from Telegram: 'autoclose off' / 'autoclose on' (the bot pins the switch in your chat,
@@ -57,7 +57,7 @@ Settings (GitHub → Settings → Secrets and variables → Actions)
 Portfolio guard (your own holdings, separate from the bot's trades)
   T212_GUARD          off | warn | on (default off). on = keeps a trailing stop-sell on every holding;
                       warn = only messages you when a holding falls through its stop level
-  T212_GUARD_PCT      how far below the highest price seen the stop sits (default 0.15 = 15%)
+  T212_GUARD_PCT      how far below the highest price seen the stop sits (default 0.10 = 10%)
   T212_GUARD_SKIP     tickers to leave alone, e.g. AUID,TSLA
   The stop only ever moves UP (it follows new highs) and is re-placed if you cancel it. Shares in pies,
   and positions opened today (e.g. the bot's own buys), are not touched. Run it in ONE scanner only.
@@ -274,12 +274,12 @@ class Trader:
         self.close_mine_on = self.close_mine_env = _on(env, "T212_CLOSE_MINE", "on")   # the scanner can pause it
         self.watch_every = _num(env, "T212_WATCH_EVERY_MIN", 3) * 60
         self.peak_run = _num(env, "T212_PEAK_RUN", 0.20)
-        self.peak_drop = _num(env, "T212_PEAK_DROP", 0.07)
+        self.peak_drop = _num(env, "T212_PEAK_DROP", 0.05)
         self.peak_falls = max(2, int(_num(env, "T212_PEAK_FALLS", 3)))
-        self.slide = _num(env, "T212_SLIDE", 0.12)
+        self.slide = _num(env, "T212_SLIDE", 0.08)
         self.slide_falls = max(2, int(_num(env, "T212_SLIDE_FALLS", 4)))
         self.slide_calm = _num(env, "T212_SLIDE_NO_HIGH_MIN", 30) * 60
-        self.guard_pct = _num(env, "T212_GUARD_PCT", 0.15)
+        self.guard_pct = _num(env, "T212_GUARD_PCT", 0.10)
         self.guard_every = _num(env, "T212_GUARD_EVERY_MIN", 10) * 60
         self.guard_skip = {x.strip().upper().split("_")[0] for x in (env.get("T212_GUARD_SKIP") or "").split(",")
                            if x.strip()}

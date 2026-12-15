@@ -290,7 +290,8 @@ class TestGuard(Base):
         self.api = GuardApi()
         self.now = [NOON]
         self.notes = []
-        self.t = T.Trader(env={"T212_GUARD": "on", **env}, api=self.api, notify=self.notes.append, state={},
+        self.t = T.Trader(env={"T212_GUARD": "on", "T212_GUARD_PCT": "0.15", "T212_PEAK_DROP": "0.07",
+                               "T212_SLIDE": "0.12", **env}, api=self.api, notify=self.notes.append, state={},
                           fx_fetch=lambda cur: 1.25, clock=lambda: self.now[0])
 
     def pass_(self, minutes=11):
@@ -458,6 +459,20 @@ class TestYourHoldings(TestGuard):
         self.assertEqual(sorted(sold), [-154.0, -100.0])                    # the bot's 154 and your 100
         self.assertEqual(self.api.pos["ABCD_US_EQ"], 0)
         self.assertEqual(len(lines), 2)
+
+
+class TestTighterDefaults(unittest.TestCase):
+    def test_defaults(self):
+        t = T.Trader(env={}, api=None, notify=lambda x: None, state={})
+        self.assertEqual((t.guard_pct, t.slide, t.peak_drop), (0.10, 0.08, 0.05))
+
+    def test_slide_at_8_percent(self):
+        g = TestYourHoldings()
+        g.make_guard(T212_SLIDE="0.08", T212_GUARD_PCT="0.10")
+        g.walk([0.50] + [0.495, 0.49, 0.485, 0.48, 0.475, 0.47, 0.465, 0.46])
+        self.assertEqual(len([o for o in g.api.calls if o["type"] == "MARKET"]), 0)   # 8% under, 24 min: wait
+        g.walk([0.455, 0.45])
+        self.assertEqual(len([o for o in g.api.calls if o["type"] == "MARKET"]), 1)
 
 
 class TestCloseCommand(TestGuard):

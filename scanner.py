@@ -58,6 +58,7 @@ from zoneinfo import ZoneInfo
 import requests
 
 from t212 import Trader
+from ask_ai import Asker
 
 NY = ZoneInfo("America/New_York")
 UK = ZoneInfo("Europe/London")
@@ -995,6 +996,8 @@ CLOSE_RE = re.compile(r"^/?(?:close|sell|exit|dump)\s+(half\s+)?(?:of\s+)?(?:my\
 YES_RE = re.compile(r"^(yes|y|yes close|yes sell|confirm|do it)\s*[.!]?$", re.I)
 
 
+BARE_TICKER_RE = re.compile(r"^/?(?:why|check|chart|what about|how about|news on|news for)?\s*\$?([A-Za-z]{1,5})\s*[?!.]?$",
+                            re.I)
 AUTOCLOSE_RE = re.compile(r"^/?auto[- ]?close(?:\s+(on|off))?\s*[.!]?$", re.I)
 PIN_ON, PIN_OFF = "AUTO-CLOSE ON", "AUTO-CLOSE OFF"
 
@@ -1964,7 +1967,7 @@ class Notifier:
         text = (f"{'🟢' if on else '🔴'} {PIN_ON if on else PIN_OFF}: the co-trader "
                 + ("may sell your own holdings again (peaks, slides, sell alerts, SEC)." if on else
                    "will NOT sell your own holdings automatically. Your 'close ABCD' requests and the "
-                   "15% stop-losses still work.")
+                   "10% stop-losses still work.")
                 + " Send 'autoclose on' / 'autoclose off' to change.")
         base = f"https://api.telegram.org/bot{self.cfg.telegram_token}"
         try:
@@ -2650,6 +2653,55 @@ class Scanner:
         al.decision = [f"{verdict} · {sym} {pct(q['pct'])} at {fp(q['price'])}", f"Catalyst: {ex['summary']}"]
         return al
 
+    # ── plain-English questions, answered by Claude with the scanner's own tools ──
+    @property
+    def asker(self) -> Asker:
+        if getattr(self, "_asker", None) is None:
+            self._asker = Asker(state=self.state.d, tools={
+                "stock_check": self._ai_stock, "movers": self._ai_movers,
+                "my_portfolio": self._ai_portfolio, "co_trader": self._ai_trades})
+        return self._asker
+
+    @staticmethod
+    def _alert_text(a: "Alert") -> str:
+        return "\n".join([f"{a.symbol} {a.title}".strip()] + a.decision + a.lines)
+
+    def _ai_stock(self, symbol: str) -> str:
+        return self._alert_text(self.why_report(str(symbol).strip().lstrip("$").upper(), time.time()))
+
+    def _ai_movers(self, price_range: str = "both", early: bool = False) -> str:
+        ranges = {"under_1": [(0.0, 1.0)], "1_to_20": [(1.0, 20.0)]}.get(price_range, [(0.0, 1.0), (1.0, 20.0)])
+        if not self.universe:
+            self.load_universe()
+        return "\n\n".join(self._alert_text(self.trending_report(lo, hi, time.time(), early=bool(early)))
+                            for lo, hi in ranges)
+
+    def _ai_portfolio(self) -> str:
+        tr = self.notifier.trader
+        if not (tr and tr.api):
+            return "Trading 212 isn't connected."
+        keep = ("quantity", "quantityInPies", "averagePricePaid", "currentPrice", "createdAt", "walletImpact", "ppl")
+        pos = [{"ticker": (p.get("instrument") or {}).get("ticker"), "name": (p.get("instrument") or {}).get("name"),
+                **{k: p[k] for k in keep if k in p}} for p in tr.api.positions()]
+        return json.dumps({"account": tr.api.summary(), "holdings": pos,
+                           "auto_close_on": bool(tr.close_mine_on)}, default=str)
+
+    def _ai_trades(self, day: str = "today", symbol: str | None = None) -> str:
+        tr = self.notifier.trader
+        if not (tr and tr.api):
+            return "Trading 212 isn't connected."
+        when = trades_day(f"trades {day or 'today'}", time.time())
+        return "\n".join(tr.trades_report(when, (symbol or "").upper() or None))
+
+    def ai_answer(self, text: str) -> "Alert":
+        try:   # 'typing…' while Claude works
+            self.http.post(f"https://api.telegram.org/bot{self.cfg.telegram_token}/sendChatAction",
+                           json_body={"chat_id": self.cfg.telegram_chat, "action": "typing"})
+        except Exception:  # noqa: BLE001
+            pass
+        answer = self.asker.ask(text)
+        return Alert("QUERY", "", "🤖 answer", [x for x in answer.split("\n")] or ["(no answer)"], [], 2)
+
     def autoclose_command(self, text: str) -> "Alert":
         """'autoclose off' pauses the co-trader selling your own holdings (both scanners), 'autoclose on'
         resumes it, 'autoclose' says which it is."""
@@ -2667,7 +2719,7 @@ class Scanner:
                 ("Resumed: the co-trader may sell your holdings again on peaks, slides, sell alerts and bad "
                  "SEC filings." if want == "on" else
                  "Paused: the co-trader won't sell your holdings by itself. It still buys and sells its own "
-                 "trades, your 15% stop-losses stay, and 'close ABCD' still works."),
+                 "trades, your 10% stop-losses stay, and 'close ABCD' still works."),
                 "Both scanners pick this up within 2 minutes. The switch is pinned at the top of this chat."], [], 2)
         on = n.autoclose_switch(time.time()) is not False
         return Alert("QUERY", "", f"auto-close is {'ON' if on else 'OFF'}",
@@ -2730,6 +2782,8 @@ class Scanner:
                     al = self.news_list(now)
                 elif word in ("help", "start", ""):
                     al = Alert("QUERY", "", "how to ask", [
+                        "Ask anything in plain English: is FFAI worth holding? · why is the market down today? · "
+                        "how is my portfolio doing? · what's the news on Tesla?",
                         "Send a ticker to check it: BFLR · why BFLR · $BFLR?",
                         "You get: price + move (any session), its own news, SEC filings, pump signs, a verdict",
                         "Ask what's trending: what's trending up? · top movers under $1 · what to buy 1-20",
@@ -2748,6 +2802,8 @@ class Scanner:
                     tick = (explicit_tickers(text) or [None])[0]
                     al = Alert("QUERY", "", "co-trader trades",
                                self.notifier.trader.trades_report(trades_day(text, now), tick), [], 2)
+                elif self.asker.on and not BARE_TICKER_RE.match(text):
+                    al = self.ai_answer(text)               # any question in plain English
                 else:
                     al = None
                     cands = explicit_tickers(text)
@@ -2773,10 +2829,13 @@ class Scanner:
                         if rep_.title != "not found":
                             al = rep_
                             break
+                    if al is None and self.asker.on:
+                        al = self.ai_answer(text)           # not a stock after all ('hi', 'spy?'): ask Claude
                     if al is None:
                         al = Alert("QUERY", "", "no ticker found", [
                             f"Got: '{text[:60]}'",
-                            "Send the ticker, e.g. BFLR (or: why BFLR · what's happening with BFLR)"], [], 2)
+                            "Send the ticker, e.g. BFLR (or: why BFLR · what's happening with BFLR)",
+                            "Plain-English questions need the AI switched on (ANTHROPIC_API_KEY in GitHub)."], [], 2)
             except Exception:                              # one bad lookup must not stop the scan
                 log.exception("Command %r failed", text)
                 al = Alert("QUERY", "", "lookup failed", [f"Couldn't check '{text[:40]}' just now, try again"], [], 2)
