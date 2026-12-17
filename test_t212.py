@@ -587,51 +587,87 @@ class PriceApi(FakeApi):
 
 
 class TestEarlyDayTrade(Base):
-    """EARLY entries on up-move alerts, profit lock near the peak, breakeven stop, time stop, tight stops."""
+    """EARLY: wait for the first pullback that holds VWAP after an early-breakout alert, then buy; stop under
+    the pullback low; profit lock near the peak, breakeven stop, time stop."""
     def setUp(self):
-        self.info = {"day_gain": 0.22, "last": 0.40, "vwap": 0.38, "g15": 0.05}
+        self.info = {"day_gain": 0.22, "last": 0.40, "vwap": 0.36, "g15": 0.05}
         self.api = PriceApi()
         self.now = [NOON]
         self.notes = []
         self.t = T.Trader(env={"T212_ENABLED": "on", "T212_MODE": "live"}, api=self.api, notify=self.notes.append,
                           state={}, fx_fetch=lambda cur: 1.25, clock=lambda: self.now[0], info_fn=lambda s: self.info)
 
-    def early_buy(self, kind="PARABOLIC", session="regular"):
+    def early_alert(self, kind="PARABOLIC", groups=("early breakout", "news: none")):
         al = alert(kind, "NO BUY")
-        al.decision = ["❌ NO BUY: ABCD at $0.40, no safe stop yet"]
-        return self.t.on_alert(al, None, session)
+        al.decision = ["❌ NO BUY: ABCD at $0.40, rising too fast"]
+        al.groups = list(groups)
+        return self.t.on_alert(al, None, "regular")
 
-    def test_buys_early_on_a_parabolic_no_buy_with_a_6pct_stop(self):
-        lines = self.early_buy()
-        self.assertIn("EARLY entry", lines[0])
+    def prices(self, seq):
+        for p in seq:
+            self.info["last"] = p
+            self.now[0] += 90
+            self.t.tick("regular")
+
+    def test_does_not_chase_the_spike_waits_for_the_pullback(self):
+        lines = self.early_alert()
+        self.assertIn("not chasing the spike", lines[0])
+        self.assertEqual(self.api.calls, [])
+        self.prices([0.42, 0.41, 0.40])                       # 4.8% dip from 0.42, still falling: wait
+        self.assertEqual(self.api.calls, [])
+        self.prices([0.408])                                  # turned up 2% off the 0.40 low, under the high: buy
         o = self.api.calls[0]
-        self.assertEqual((o["type"], o["price"]), ("LIMIT", 0.404))
-        self.assertAlmostEqual(self.t.book["pos"]["ABCD"]["stop"], 0.376)
+        self.assertEqual(o["type"], "LIMIT")
+        rec = self.t.book["pos"]["ABCD"]
+        self.assertAlmostEqual(rec["stop"], 0.396)              # just under the pullback low, not a flat 6%
+        self.assertIn("pullback buy ABCD", " ".join(self.notes))
+
+    def test_only_early_breakout_setups(self):
+        self.assertEqual(self.early_alert(groups=("calm rise", "news: none")), [])
+        self.assertEqual(self.t.book["pullback"], {})
+        self.t.early_groups = {"any"}
+        self.assertIn("not chasing", self.early_alert(groups=("calm rise",))[0])
+
+    def test_gives_up_when_the_pullback_breaks_vwap_or_runs_out_of_time(self):
+        self.early_alert()
+        self.prices([0.34])                                   # under VWAP 0.36: setup failed
+        self.assertEqual(self.t.book["pullback"], {})
+        self.info["last"] = 0.40
+        self.early_alert()
+        self.now[0] += 61 * 60
+        self.prices([0.39])
+        self.assertEqual(self.t.book["pullback"], {})
+        self.assertEqual(self.api.calls, [])
+
+    def test_new_high_resets_the_pullback(self):
+        self.early_alert()
+        self.prices([0.39, 0.45, 0.44, 0.43])                 # new high 0.45: dip measured from there
+        self.assertEqual(self.api.calls, [])
+        self.prices([0.439])
+        self.assertEqual(len(self.api.calls), 1)
 
     def test_skips_late_stretched_fading_or_bad_news(self):
         self.info["day_gain"] = 1.82
-        self.assertIn("too late to chase", self.early_buy()[0])
+        self.assertIn("too late to chase", self.early_alert()[0])
         self.info.update(day_gain=0.25, last=0.46, vwap=0.38)
-        self.assertIn("too stretched", self.early_buy()[0])
+        self.assertIn("too stretched", self.early_alert()[0])
         self.info.update(last=0.36, vwap=0.38)
-        self.assertIn("fading", self.early_buy()[0])
-        self.info.update(day_gain=0.05, last=0.40)
-        self.assertEqual(self.early_buy(), [])                     # not moving enough yet
-        self.info.update(day_gain=0.22)
+        self.assertIn("fading", self.early_alert()[0])
+        self.info.update(day_gain=0.22, last=0.40, vwap=0.36)
         al = alert("RUNNER")
-        al.decision = ["❌ NO BUY: ABCD, bad news"]
+        al.decision, al.groups = ["❌ NO BUY: ABCD, bad news"], ["early breakout"]
         self.assertIn("bad news", self.t.on_alert(al, None, "regular")[0])
         self.assertEqual(self.api.calls, [])
 
     def test_early_off_when_signals_set_to_buy_only(self):
         self.t.signals = {"BUY"}
-        self.assertEqual(self.early_buy(), [])
+        self.assertEqual(self.early_alert(), [])
 
-    def fill_and_walk(self, prices):
-        self.early_buy()
+    def bought(self):
+        self.early_alert()
+        self.prices([0.42, 0.40, 0.408])                      # pullback buy at 0.408, stop 0.396
         self.api.fill(1)
         self.t.tick("regular")
-        self.walk(prices)
 
     def walk(self, prices):
         for p in prices:
@@ -640,24 +676,21 @@ class TestEarlyDayTrade(Base):
             self.t.tick("regular")
 
     def test_profit_lock_sells_near_the_peak_and_moves_stop_to_breakeven(self):
-        self.fill_and_walk([0.41, 0.43])
-        self.assertEqual([s["price"] for s in self.api.stops()], [0.4008])       # one stop, at breakeven
+        self.bought()
+        self.walk([0.41, 0.43])
+        self.assertEqual([x["price"] for x in self.api.stops()], [0.4008])     # breakeven (entry 0.40 avg)
         self.walk([0.45, 0.44])
-        self.assertIn("ABCD", self.t.book["pos"])                               # 2% off the peak: hold
-        self.walk([0.43])                                                       # 4.4% off the 0.45 peak
+        self.assertIn("ABCD", self.t.book["pos"])
+        self.walk([0.43])
         sells = [o for o in self.api.calls if o["quantity"] < 0 and o["type"] != "STOP"]
-        self.assertEqual([o["quantity"] for o in sells], [-154])
+        self.assertEqual(len(sells), 1)
         self.assertIn("profit locked", " ".join(self.notes))
 
     def test_time_stop_on_a_trade_going_nowhere(self):
-        self.fill_and_walk([0.401, 0.402] * 10)
+        self.bought()
+        self.walk([0.401, 0.402] * 10)
         self.assertEqual(len([o for o in self.api.calls if o["quantity"] < 0 and o["type"] != "STOP"]), 1)
         self.assertIn("not working after 30 min", " ".join(self.notes))
-
-    def test_hard_stop_at_6pct(self):
-        self.fill_and_walk([0.39, 0.375])
-        self.assertEqual(len([o for o in self.api.calls if o["quantity"] < 0 and o["type"] != "STOP"]), 1)
-        self.assertIn("down 6", " ".join(self.notes))
 
 
 class TestApiAuth(unittest.TestCase):

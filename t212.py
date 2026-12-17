@@ -44,6 +44,12 @@ Settings (GitHub → Settings → Secrets and variables → Actions)
                                chase a +150% spike), holding above VWAP but not stretched more than
                                T212_EARLY_MAX_VWAP (15%) over it, no bad news / wide spread / SEC pump risk.
              T212_LIVE_UNPROVEN  on to also allow ENTER/WATCH buys with real money (default off)
+             EARLY waits for the pullback: after the alert it watches the stock and buys only once it has
+                               dipped T212_PB_MIN (3%)..T212_PB_MAX (12%) from the burst high, held VWAP, and
+                               turned back up T212_PB_TURN (2%) off the low, still under the high. The stop goes
+                               just under that pullback low. Gives up after T212_PB_WAIT_MIN (60) or if VWAP breaks.
+                               Only for alerts in T212_EARLY_GROUPS (default 'early breakout', the one setup with
+                               a positive paper record so far; 'any' = every up-move alert).
              Profit lock (every bot trade): once up T212_LOCK_START (5%) the stop moves to breakeven, and
                                it sells when the price drops T212_LOCK_TRAIL (4%) from its peak.
              Time stop (EARLY trades): sold if not up T212_TIME_MIN_GAIN (2%) after T212_TIME_STOP_MIN (30).
@@ -77,6 +83,7 @@ from __future__ import annotations
 
 import logging
 import math
+from types import SimpleNamespace
 import os
 import time
 from datetime import date, datetime
@@ -302,6 +309,12 @@ class Trader:
         self.early_min = _num(env, "T212_EARLY_MIN_GAIN", 0.10)
         self.early_max = _num(env, "T212_EARLY_MAX_GAIN", 0.60)
         self.early_vwap = _num(env, "T212_EARLY_MAX_VWAP", 0.15)
+        self.early_groups = {x.strip().lower() for x in (env.get("T212_EARLY_GROUPS") or "early breakout").split(",")
+                             if x.strip()}
+        self.pb_min = _num(env, "T212_PB_MIN", 0.03)
+        self.pb_max = _num(env, "T212_PB_MAX", 0.12)
+        self.pb_turn = _num(env, "T212_PB_TURN", 0.02)
+        self.pb_wait = _num(env, "T212_PB_WAIT_MIN", 60) * 60
         self.lock_start = _num(env, "T212_LOCK_START", 0.05)
         self.lock_trail = _num(env, "T212_LOCK_TRAIL", 0.04)
         self.time_stop = _num(env, "T212_TIME_STOP_MIN", 30) * 60
@@ -353,6 +366,7 @@ class Trader:
         book.setdefault("guard", {})
         book.setdefault("sec_seen", {})
         book.setdefault("watch", {})
+        book.setdefault("pullback", {})
 
     def journal(self, what: str, sym: str, qty: float, price: float | None, session: str | None,
                 entry: float | None = None) -> None:
@@ -450,6 +464,9 @@ class Trader:
         """The bot's own day-trade entry: (buy?, why not). Early in the move, holding above VWAP, not stretched."""
         if al.kind not in self.EARLY_KINDS:
             return False, ""
+        groups = {g.lower() for g in (getattr(al, "groups", None) or [])}
+        if "any" not in self.early_groups and not groups & self.early_groups:
+            return False, ""                           # not a setup with a winning record: don't trade it
         said = " ".join(getattr(al, "decision", []) or []).lower()
         if "bad news" in said or "too wide" in said:
             return False, "bad news or wide spread"
@@ -468,24 +485,25 @@ class Trader:
                 return False, f"{(last / vwap - 1) * 100:.0f}% over VWAP, too stretched"
         return True, ""
 
-    def enter(self, al, plan: dict | None, session: str | None) -> list[str]:
-        sym, sig = al.symbol, self.signal_of(al)
+    def enter(self, al, plan: dict | None, session: str | None, pulled: bool = False) -> list[str]:
+        sym, sig = al.symbol, ("EARLY" if pulled else self.signal_of(al))
         pre = f"🤖 Trading 212 ({self.label}):"
         if sym in self.book["pos"]:
             return []                                   # already in it
-        if sig not in self.signals:
+        if sig not in self.signals and not pulled:
             if "EARLY" not in self.signals:
                 return []
             ok, why = self.early(al, session)
             if not ok:
                 return [f"{pre} no early buy: {why}"] if why else []
-            sig = "EARLY"
             info = self.info_fn(sym) or {}
             price = info.get("last") or al.price
             if not price or session not in self.limits:
                 return []
-            plan = {"open": True, "stop": price * (1 - self.limits[session][1]), "entry": price}
-            al.price = price
+            if sym not in self.book["pullback"]:
+                self.book["pullback"][sym] = {"t": self.clock(), "hi": price, "lo": None, "session": session}
+            return [f"{pre} early setup: not chasing the spike, buying on the first pullback that holds "
+                    f"(dip {self.pb_min * 100:.0f}-{self.pb_max * 100:.0f}% from the high, then a turn up)"]
         if not plan or not plan.get("open") or not plan.get("stop"):
             return [f"{pre} no stop in the plan, not buying"]
         price = al.price or plan.get("entry")
@@ -548,7 +566,7 @@ class Trader:
             days.pop(d)
         self.record(f"{sym} {how}")
         self.journal("buy sent", sym, qty, price, session)
-        tag = "EARLY entry: " if sig == "EARLY" else ""
+        tag = "pullback entry: " if sig == "EARLY" else ""
         return [f"{pre} {tag}{how} (~{qty * limit / rate:,.0f} {self.currency}) · stop {fp(rec['stop'])} goes in once "
                 f"filled · profit lock from +{self.lock_start * 100:.0f}%"]
 
@@ -643,6 +661,11 @@ class Trader:
                 self.guard()
             except ApiError as e:
                 log.warning("Portfolio guard check failed: %s", e)
+        if self.enabled and self.book["pullback"]:
+            try:
+                self.pullbacks(session)
+            except ApiError as e:
+                log.warning("Pullback check failed: %s", e)
         if not self.enabled or not self.book["pos"]:
             return
         try:
@@ -758,6 +781,36 @@ class Trader:
         elif sold is None:
             self.notify(f"🤖⚠️ Trading 212: early exit on {rec['sym']} ({why}) couldn't sell yet, retrying")
         return True
+
+    def pullbacks(self, session: str | None) -> None:
+        """Watched early setups: buy the first pullback that holds VWAP and turns back up; drop the rest."""
+        now = self.clock()
+        for sym, w in list(self.book["pullback"].items()):
+            info = (self.info_fn(sym) if self.info_fn else None) or {}
+            last, vwap = info.get("last"), info.get("vwap")
+            if (now - w["t"] > self.pb_wait or session != w.get("session") or sym in self.book["pos"]
+                    or not last):
+                self.book["pullback"].pop(sym, None)
+                continue
+            if last > w["hi"]:
+                w["hi"], w["lo"] = last, None          # new high: the pullback starts again from here
+                continue
+            w["lo"] = min(w["lo"] or last, last)
+            dip = 1 - w["lo"] / w["hi"]
+            if dip > self.pb_max or (vwap and last < vwap * 0.97):
+                self.book["pullback"].pop(sym, None)
+                self.record(f"{sym} pullback failed (dip {dip * 100:.0f}%{', lost VWAP' if vwap and last < vwap * 0.97 else ''})")
+                continue
+            held = not vwap or w["lo"] >= vwap * 0.98
+            if dip >= self.pb_min and held and last >= w["lo"] * (1 + self.pb_turn) - 1e-9 and last < w["hi"]:
+                self.book["pullback"].pop(sym, None)
+                stop = max(w["lo"] * 0.99, last * (1 - self.limits.get(session or "", self.limits["afterhours"])[1]))
+                al = SimpleNamespace(kind="PULLBACK", symbol=sym, price=last, call="", decision=[], lines=[])
+                plan = {"open": True, "stop": stop, "entry": last}
+                lines = self.enter(al, plan, session, pulled=True)
+                why = (f"pullback buy {sym}: dipped {dip * 100:.0f}% from {fp(w['hi'])} to {fp(w['lo'])}, held VWAP, "
+                       f"turned up to {fp(last)}")
+                self.notify("\n".join([f"🤖 Trading 212 ({self.label}): {why}"] + lines))
 
     def raise_stop(self, rec: dict, new: float) -> None:
         if new <= rec.get("stop", 0):

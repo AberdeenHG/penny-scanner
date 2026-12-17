@@ -2656,6 +2656,14 @@ class Scanner:
     def trade_info(self, sym: str) -> dict | None:
         """What the co-trader's EARLY rule needs: today's move, last price, VWAP, last 15-min move."""
         a = self.analysis.get(sym)
+        if a is None or time.time() - a.last_ts > 150:          # stale: fetch a fresh chart for this one stock
+            try:
+                s = fetch_charts(self.http, [sym]).get(sym)
+                fresh = analyze(s, self.universe.get(sym, {}).get("prev")) if s else None
+                if fresh:
+                    a = self.analysis[sym] = fresh
+            except Exception as e:  # noqa: BLE001 — a failed refresh just uses what we had
+                log.warning("refresh %s failed: %s", sym, e)
         return None if not a else {"day_gain": a.day_gain, "last": a.last, "vwap": a.vwap, "g15": a.g15}
 
     # ── plain-English questions, answered by Claude with the scanner's own tools ──
