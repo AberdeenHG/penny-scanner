@@ -733,5 +733,92 @@ class TestApiAuth(unittest.TestCase):
         api.positions.__self__  # still usable
 
 
+class TestSurge(Base):
+    """SURGE: a stock rising very fast is bought at once (no pullback wait); tight stop; quick exit near the peak."""
+    def setUp(self):
+        self.info = {"day_gain": 0.45, "last": 0.40, "vwap": 0.33, "g15": 0.14, "hod": 0.405}
+        self.api = PriceApi()
+        self.now = [NOON]
+        self.notes = []
+        self.t = T.Trader(env={"T212_ENABLED": "on", "T212_SIGNALS": "BUY,SURGE"}, api=self.api,
+                          notify=self.notes.append, state={}, fx_fetch=lambda cur: 1.25, clock=lambda: self.now[0],
+                          info_fn=lambda s: self.info)
+
+    def fire(self, kind="PARABOLIC"):
+        al = alert(kind, "NO BUY")
+        al.decision, al.groups = ["❌ NO BUY: ABCD, rising too fast"], ["calm rise"]
+        return self.t.on_alert(al, None, "regular")
+
+    def walk(self, prices):
+        for p in prices:
+            self.api.px = p
+            self.now[0] += 90
+            self.t.tick("regular")
+
+    def bought(self):
+        self.fire()
+        self.api.fill(1)
+        self.t.tick("regular")
+
+    def sells(self):
+        return [o for o in self.api.calls if o["quantity"] < 0 and o["type"] != "STOP"]
+
+    def test_buys_a_fast_mover_at_once_half_size_tight_stop(self):
+        lines = self.fire()
+        o = self.api.calls[0]
+        self.assertEqual((o["type"], o["price"]), ("LIMIT", 0.404))
+        self.assertEqual(o["quantity"], 77)                   # half of £50 × 1.25 / $0.404
+        self.assertAlmostEqual(self.t.book["pos"]["ABCD"]["stop"], 0.384)   # 4% under the buy
+        self.assertIn("surge entry (+45% today, +14% in 15 min)", lines[0])
+
+    def test_skips_slow_stalled_fading_or_too_far_gone(self):
+        self.info["g15"] = 0.04
+        self.assertEqual(self.fire(), [])                     # not fast enough right now
+        self.info.update(g15=0.14, hod=0.46)
+        self.assertIn("stalled", self.fire()[0])
+        self.info.update(hod=0.405, vwap=0.42)
+        self.assertIn("fading", self.fire()[0])
+        self.info.update(vwap=0.33, day_gain=3.5)
+        self.assertIn("past the surge limit", self.fire()[0])
+        self.assertEqual(self.api.calls, [])
+
+    def test_not_for_crash_alerts_and_off_unless_asked(self):
+        self.assertEqual(self.fire("CRASH"), [])
+        self.t.signals = {"BUY"}
+        self.assertEqual(self.fire(), [])
+        self.assertEqual(self.api.calls, [])
+
+    def test_live_money_needs_unproven_switch(self):
+        live = T.Trader(env={"T212_ENABLED": "on", "T212_MODE": "live", "T212_SIGNALS": "BUY,SURGE"}, api=FakeApi())
+        self.assertNotIn("SURGE", live.signals)
+        live = T.Trader(env={"T212_ENABLED": "on", "T212_MODE": "live", "T212_SIGNALS": "BUY,SURGE",
+                             "T212_LIVE_UNPROVEN": "on"}, api=FakeApi())
+        self.assertIn("SURGE", live.signals)
+
+    def test_sells_on_a_4pct_drop_from_the_peak(self):
+        self.bought()
+        self.walk([0.41, 0.42])                               # +5%: stop to breakeven
+        self.assertEqual([x["price"] for x in self.api.stops()], [0.4008])
+        self.walk([0.46, 0.45])                               # peak 0.46, -2%: hold
+        self.assertEqual(self.sells(), [])
+        self.walk([0.44])                                     # -4.3% off the peak: sell, +10% on the trade
+        self.assertEqual(len(self.sells()), 1)
+        self.assertIn("profit locked", " ".join(self.notes))
+
+    def test_quick_time_stop(self):
+        self.bought()
+        self.walk([0.401] * 7)                                # 10+ min, going nowhere
+        self.assertEqual(len(self.sells()), 1)
+        self.assertIn("not working after 10 min", " ".join(self.notes))
+
+    def test_surge_first_then_early_pullback_fallback(self):
+        self.t.signals = {"BUY", "SURGE", "EARLY"}
+        self.t.early_groups = {"any"}
+        self.info["g15"] = 0.04                               # not a surge: the EARLY pullback rule takes it
+        self.info.update(day_gain=0.22, vwap=0.36)
+        self.assertIn("not chasing", self.fire()[0])
+        self.assertEqual(self.api.calls, [])
+
+
 if __name__ == "__main__":
     unittest.main()

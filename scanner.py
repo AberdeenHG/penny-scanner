@@ -2664,7 +2664,8 @@ class Scanner:
                     a = self.analysis[sym] = fresh
             except Exception as e:  # noqa: BLE001 — a failed refresh just uses what we had
                 log.warning("refresh %s failed: %s", sym, e)
-        return None if not a else {"day_gain": a.day_gain, "last": a.last, "vwap": a.vwap, "g15": a.g15}
+        return None if not a else {"day_gain": a.day_gain, "last": a.last, "vwap": a.vwap, "g15": a.g15,
+                                 "hod": a.hod}
 
     # ── plain-English questions, answered by Claude with the scanner's own tools ──
     @property

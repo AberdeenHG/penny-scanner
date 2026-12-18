@@ -50,6 +50,17 @@ Settings (GitHub → Settings → Secrets and variables → Actions)
                                just under that pullback low. Gives up after T212_PB_WAIT_MIN (60) or if VWAP breaks.
                                Only for alerts in T212_EARLY_GROUPS (default 'early breakout', the one setup with
                                a positive paper record so far; 'any' = every up-move alert).
+             SURGE = buy a stock that is rising very fast RIGHT NOW (parabolic / black swan up / runner),
+                               no pullback wait: up at least T212_SURGE_MIN_GAIN (20%) on the day and
+                               T212_SURGE_MIN_15M (10%) in the last 15 min, above VWAP, within T212_SURGE_NEAR_HIGH (3%)
+                               of the day's high, not past T212_SURGE_MAX_GAIN (+300%), no bad news / wide spread /
+                               SEC pump risk. Sized at T212_SURGE_SIZE (0.5) of T212_PER_TRADE. Stop T212_SURGE_STOP (4%)
+                               under the buy. Exits are quicker than other trades: from +T212_SURGE_LOCK_START (3%)
+                               the stop goes to breakeven and it sells on a T212_SURGE_TRAIL (4%) drop from the peak;
+                               sold if not up 2% after T212_SURGE_TIME_MIN (10). Add SURGE to T212_SIGNALS to use it;
+                               with real money it also needs T212_LIVE_UNPROVEN=on (it has no track record yet).
+                               If both SURGE and EARLY are on, a stock that qualifies as a surge is bought at once,
+                               otherwise the EARLY pullback rule still applies.
              Profit lock (every bot trade): once up T212_LOCK_START (5%) the stop moves to breakeven, and
                                it sells when the price drops T212_LOCK_TRAIL (4%) from its peak.
              Time stop (EARLY trades): sold if not up T212_TIME_MIN_GAIN (2%) after T212_TIME_STOP_MIN (30).
@@ -315,6 +326,16 @@ class Trader:
         self.pb_max = _num(env, "T212_PB_MAX", 0.12)
         self.pb_turn = _num(env, "T212_PB_TURN", 0.02)
         self.pb_wait = _num(env, "T212_PB_WAIT_MIN", 60) * 60
+        # SURGE: buy a stock rising very fast at once (no pullback wait), sell quickly near the peak
+        self.surge_min = _num(env, "T212_SURGE_MIN_GAIN", 0.20)
+        self.surge_max = _num(env, "T212_SURGE_MAX_GAIN", 3.00)
+        self.surge_15m = _num(env, "T212_SURGE_MIN_15M", 0.10)
+        self.surge_near_high = _num(env, "T212_SURGE_NEAR_HIGH", 0.03)
+        self.surge_stop = _num(env, "T212_SURGE_STOP", 0.04)
+        self.surge_size = _num(env, "T212_SURGE_SIZE", 0.5)
+        self.surge_lock = _num(env, "T212_SURGE_LOCK_START", 0.03)
+        self.surge_trail = _num(env, "T212_SURGE_TRAIL", 0.04)
+        self.surge_time = _num(env, "T212_SURGE_TIME_MIN", 10) * 60
         self.lock_start = _num(env, "T212_LOCK_START", 0.05)
         self.lock_trail = _num(env, "T212_LOCK_TRAIL", 0.04)
         self.time_stop = _num(env, "T212_TIME_STOP_MIN", 30) * 60
@@ -485,12 +506,45 @@ class Trader:
                 return False, f"{(last / vwap - 1) * 100:.0f}% over VWAP, too stretched"
         return True, ""
 
-    def enter(self, al, plan: dict | None, session: str | None, pulled: bool = False) -> list[str]:
-        sym, sig = al.symbol, ("EARLY" if pulled else self.signal_of(al))
+    SURGE_KINDS = ("PARABOLIC", "BLACKSWAN", "RUNNER")
+
+    def surge(self, al, session: str | None) -> tuple[dict | None, str]:
+        """SURGE: (plan to buy now, why not). The stock is rising very fast right now and still at its high."""
+        if al.kind not in self.SURGE_KINDS:
+            return None, ""
+        said = " ".join(getattr(al, "decision", []) or []).lower()
+        if "bad news" in said or "too wide" in said:
+            return None, "bad news or wide spread"
+        info = (self.info_fn(al.symbol) if self.info_fn else None) or {}
+        g, g15 = info.get("day_gain"), info.get("g15")
+        last, vwap, hod = info.get("last") or al.price, info.get("vwap"), info.get("hod")
+        if g is None or g15 is None or not last or session not in self.limits:
+            return None, ""
+        if g < self.surge_min or g15 < self.surge_15m:
+            return None, ""                             # not a fast mover (yet)
+        if g > self.surge_max:
+            return None, f"already +{g * 100:.0f}% today, past the surge limit (+{self.surge_max * 100:.0f}%)"
+        if vwap and last < vwap:
+            return None, "below VWAP, the surge is fading"
+        if hod and last < hod * (1 - self.surge_near_high):
+            return None, f"{(1 - last / hod) * 100:.0f}% off the day's high, the surge has stalled"
+        stop = tick_round(last * (1 - self.surge_stop))
+        return {"open": True, "entry": last, "stop": stop, "why": f"+{g * 100:.0f}% today, +{g15 * 100:.0f}% in 15 min"}, ""
+
+    def enter(self, al, plan: dict | None, session: str | None, pulled: bool = False,
+              kind: str | None = None) -> list[str]:
+        sym, sig = al.symbol, (kind or ("EARLY" if pulled else self.signal_of(al)))
         pre = f"🤖 Trading 212 ({self.label}):"
         if sym in self.book["pos"]:
             return []                                   # already in it
-        if sig not in self.signals and not pulled:
+        if sig not in self.signals and not pulled and not kind and "SURGE" in self.signals:
+            sp, why = self.surge(al, session)
+            if sp:
+                al.price = sp["entry"]
+                return self.enter(al, sp, session, kind="SURGE")
+            if why and "EARLY" not in self.signals:
+                return [f"{pre} no surge buy: {why}"]
+        if sig not in self.signals and not pulled and not kind:
             if "EARLY" not in self.signals:
                 return []
             ok, why = self.early(al, session)
@@ -535,6 +589,8 @@ class Trader:
             return [f"{pre} couldn't get the exchange rate, not buying"]
         limit = tick_round(price * (1 + self.slip))
         budget = self.per_trade * (self.night_size if session == "overnight" else 1)
+        if sig == "SURGE":
+            budget *= self.surge_size
         qty = math.floor(budget * rate / limit)
         if inst.get("maxOpenQuantity"):
             qty = min(qty, int(inst["maxOpenQuantity"]))
@@ -566,9 +622,10 @@ class Trader:
             days.pop(d)
         self.record(f"{sym} {how}")
         self.journal("buy sent", sym, qty, price, session)
-        tag = "pullback entry: " if sig == "EARLY" else ""
+        tag = {"EARLY": "pullback entry: ", "SURGE": f"surge entry ({plan.get('why', 'fast mover')}): "}.get(sig, "")
+        lock, trail = (self.surge_lock, self.surge_trail) if sig == "SURGE" else (self.lock_start, self.lock_trail)
         return [f"{pre} {tag}{how} (~{qty * limit / rate:,.0f} {self.currency}) · stop {fp(rec['stop'])} goes in once "
-                f"filled · profit lock from +{self.lock_start * 100:.0f}%"]
+                f"filled · from +{lock * 100:.0f}% it sells on a {trail * 100:.0f}% drop from the peak"]
 
     def exit(self, sym: str, part: float, why: str, plan: dict | None, session: str | None) -> list[str]:
         rec = self.book["pos"].get(sym)
@@ -760,18 +817,21 @@ class Trader:
         falling = len(last) == self.exit_falls and all(a > b for a, b in zip(last, last[1:]))
         high = rec["high"] = max(rec.get("high") or entry, price)
         up = high / entry - 1
-        if up >= self.lock_start and price <= high * (1 - self.lock_trail):
+        surge = rec.get("kind") == "SURGE"
+        lock_start, lock_trail = (self.surge_lock, self.surge_trail) if surge else (self.lock_start, self.lock_trail)
+        time_stop = self.surge_time if surge else (self.time_stop if rec.get("kind") == "EARLY" else 0)
+        if up >= lock_start and price <= high * (1 - lock_trail):
             why = (f"profit locked: ran +{up * 100:.0f}% to {fp(high)}, now {(1 - price / high) * 100:.0f}% off the "
                    f"peak ({(price / entry - 1) * 100:+.0f}% on the trade)")
-        elif (rec.get("kind") == "EARLY" and self.time_stop and self.clock() - rec["ts"] >= self.time_stop
-              and price < entry * (1 + self.time_gain) and up < self.lock_start):
-            why = f"not working after {self.time_stop / 60:.0f} min ({(price / entry - 1) * 100:+.1f}%)"
+        elif (time_stop and self.clock() - rec["ts"] >= time_stop
+              and price < entry * (1 + self.time_gain) and up < lock_start):
+            why = f"not working after {time_stop / 60:.0f} min ({(price / entry - 1) * 100:+.1f}%)"
         elif loss >= max_loss:
             why = f"down {loss * 100:.1f}% from {fp(entry)}"
         elif loss >= exit_loss and falling:
             why = f"down {loss * 100:.1f}% and still falling ({self.exit_falls} lower prices in a row)"
         else:
-            if up >= self.lock_start and rec.get("stop", 0) < entry and price > entry * 1.01:
+            if up >= lock_start and rec.get("stop", 0) < entry and price > entry * 1.01:
                 self.raise_stop(rec, tick_round(entry * 1.002))      # a winner never turns into a loser
             return False
         sold = self.sell(rec, 1.0, session)
