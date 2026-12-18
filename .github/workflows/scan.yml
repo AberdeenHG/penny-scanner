@@ -91,6 +91,16 @@ jobs:
       T212_EXTENDED: ${{ vars.T212_EXTENDED }}
       T212_OVERNIGHT: ${{ vars.T212_OVERNIGHT }}
       T212_OVERNIGHT_SIZE: ${{ vars.T212_OVERNIGHT_SIZE }}
+      # SURGE: buy very fast movers at once, sell quickly near the peak (add SURGE to T212_SIGNALS)
+      T212_SURGE_MIN_GAIN: ${{ vars.T212_SURGE_MIN_GAIN }}
+      T212_SURGE_MAX_GAIN: ${{ vars.T212_SURGE_MAX_GAIN }}
+      T212_SURGE_MIN_15M: ${{ vars.T212_SURGE_MIN_15M }}
+      T212_SURGE_NEAR_HIGH: ${{ vars.T212_SURGE_NEAR_HIGH }}
+      T212_SURGE_STOP: ${{ vars.T212_SURGE_STOP }}
+      T212_SURGE_SIZE: ${{ vars.T212_SURGE_SIZE }}
+      T212_SURGE_LOCK_START: ${{ vars.T212_SURGE_LOCK_START }}
+      T212_SURGE_TRAIL: ${{ vars.T212_SURGE_TRAIL }}
+      T212_SURGE_TIME_MIN: ${{ vars.T212_SURGE_TIME_MIN }}
       # portfolio guard: trailing stops on your own holdings (this scanner only, never both)
       T212_GUARD: ${{ vars.T212_GUARD }}
       T212_GUARD_PCT: ${{ vars.T212_GUARD_PCT }}
